@@ -2251,6 +2251,22 @@ where
                             return Ok(());
                         }
 
+                        // An incremental transfer waits for the requestor to delete each chunk, which only
+                        // PropertyNotify tells. Requestors are not necessarily windows the WM selected that
+                        // event on (GTK 3 asks from an InputOnly window), so select it, keeping what is
+                        // selected already.
+                        let selected = conn
+                            .get_window_attributes(n.requestor)?
+                            .reply()
+                            .map(|attributes| attributes.your_event_mask)
+                            .unwrap_or_default();
+                        if !selected.contains(EventMask::PROPERTY_CHANGE) {
+                            conn.change_window_attributes(
+                                n.requestor,
+                                &ChangeWindowAttributesAux::new().event_mask(selected | EventMask::PROPERTY_CHANGE),
+                            )?;
+                        }
+
                         let (recv_fd, send_fd) = rustix::pipe::pipe_with(
                             rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
                         )
