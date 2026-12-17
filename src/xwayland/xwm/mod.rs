@@ -1942,6 +1942,9 @@ where
                             &[0 /*WithdrawnState*/, 0 /*WINDOW_NONE*/],
                         )?;
 
+                        // set_space_assignment locks the surface's state itself.
+                        drop(state);
+
                         // When withdrawing a window, the EWMH spec says the WM should unset
                         // _NET_WM_DESKTOP to support legacy applications that may re-use windows.
                         surface.set_space_assignment(None)?;
