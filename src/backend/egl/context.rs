@@ -371,9 +371,25 @@ impl EGLContext {
     #[instrument(level = "trace", skip_all, parent = &self.span, err)]
     #[profiling::function]
     pub unsafe fn make_current(&self) -> Result<(), MakeCurrentError> {
+        let display = **self.display.get_display_handle();
+        unsafe {
+            if std::ptr::eq(ffi::egl::GetCurrentContext(), self.context as *const _)
+                && std::ptr::eq(ffi::egl::GetCurrentDisplay(), display as *const _)
+                && std::ptr::eq(
+                    ffi::egl::GetCurrentSurface(ffi::egl::DRAW as ffi::egl::types::EGLint),
+                    ffi::egl::NO_SURFACE as *const _,
+                )
+                && std::ptr::eq(
+                    ffi::egl::GetCurrentSurface(ffi::egl::READ as ffi::egl::types::EGLint),
+                    ffi::egl::NO_SURFACE as *const _,
+                )
+            {
+                return Ok(());
+            }
+        }
         wrap_egl_call_bool(|| unsafe {
             ffi::egl::MakeCurrent(
-                **self.display.get_display_handle(),
+                display,
                 ffi::egl::NO_SURFACE,
                 ffi::egl::NO_SURFACE,
                 self.context,
@@ -409,11 +425,27 @@ impl EGLContext {
         draw_surface: &EGLSurface,
         read_surface: &EGLSurface,
     ) -> Result<(), MakeCurrentError> {
+        let display = **self.display.get_display_handle();
         let draw_surface_ptr = draw_surface.surface.load(Ordering::SeqCst);
         let read_surface_ptr = read_surface.surface.load(Ordering::SeqCst);
+        unsafe {
+            if std::ptr::eq(ffi::egl::GetCurrentContext(), self.context as *const _)
+                && std::ptr::eq(ffi::egl::GetCurrentDisplay(), display as *const _)
+                && std::ptr::eq(
+                    ffi::egl::GetCurrentSurface(ffi::egl::DRAW as ffi::egl::types::EGLint),
+                    draw_surface_ptr as *const _,
+                )
+                && std::ptr::eq(
+                    ffi::egl::GetCurrentSurface(ffi::egl::READ as ffi::egl::types::EGLint),
+                    read_surface_ptr as *const _,
+                )
+            {
+                return Ok(());
+            }
+        }
         wrap_egl_call_bool(|| unsafe {
             ffi::egl::MakeCurrent(
-                **self.display.get_display_handle(),
+                display,
                 draw_surface_ptr,
                 read_surface_ptr,
                 self.context,
