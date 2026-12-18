@@ -824,25 +824,18 @@ impl X11Surface {
 
         if let Some(conn) = self.conn.upgrade() {
             if let Some(servertime_counter) = self.servertime_counter {
-                let now = xsync_value(
-                    conn.sync_query_counter(servertime_counter)?
-                        .reply_unchecked()?
-                        .ok_or(SyncRequestError::NotSupported)?
-                        .counter_value,
-                ) as u64;
-                // The SERVERTIME counter is an unsigned 64-bit millisecond value.
-                let timeout = value_to_xsync(now.wrapping_add(timeout.as_millis() as u64) as i64);
-
                 let alarm = conn.generate_id()?;
 
+                // Relative to the SERVERTIME counter (milliseconds) when the server creates the alarm, so the
+                // compositor does not wait for an answer: a configure must not stall it on a busy or stuck X server.
                 let aux = CreateAlarmAux::new()
-                    .counter(self.servertime_counter)
-                    .value_type(VALUETYPE::ABSOLUTE)
-                    .value(timeout)
+                    .counter(servertime_counter)
+                    .value_type(VALUETYPE::RELATIVE)
+                    .value(value_to_xsync(timeout.as_millis() as i64))
                     .test_type(TESTTYPE::POSITIVE_COMPARISON)
                     .delta(value_to_xsync(0))
                     .events(1);
-                conn.sync_create_alarm(alarm, &aux)?.check()?;
+                conn.sync_create_alarm(alarm, &aux)?;
                 conn.flush()?;
 
                 state.sync_timeout_alarm = Some(alarm);
