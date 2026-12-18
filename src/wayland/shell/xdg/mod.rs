@@ -1966,6 +1966,23 @@ impl PopupSurface {
     ) {
         let _span = trace_span!("xdg-popup pre-commit", surface = %surface.id()).entered();
 
+        let Some(popup) = state
+            .xdg_shell_state()
+            .known_popups
+            .iter()
+            .find(|handle| handle.wl_surface == *surface)
+            .cloned()
+        else {
+            // The xdg_popup was destroyed, while the wl_surface (and its permanent pre-commit hook)
+            // is still alive. Drop any lingering grab request and ignore the commit for the gone role.
+            compositor::with_states(surface, |states| {
+                if let Some(role) = states.data_map.get::<XdgPopupSurfaceData>() {
+                    role.lock().unwrap().requested_grab = None;
+                }
+            });
+            return;
+        };
+
         let res = compositor::with_states(surface, |states| {
             let mut role = states
                 .data_map
@@ -1989,14 +2006,9 @@ impl PopupSurface {
 
             let grab = role.requested_grab.take();
             if grab.is_some() && had_buffer_before {
-                let popups = &state.xdg_shell_state().known_popups;
-                if let Some(popup) = popups.iter().find(|handle| handle.wl_surface == *surface) {
-                    popup
-                        .shell_surface
-                        .post_error(xdg_popup::Error::InvalidGrab, "tried to grab after being mapped");
-                } else {
-                    error!("surface missing from known popups");
-                }
+                popup
+                    .shell_surface
+                    .post_error(xdg_popup::Error::InvalidGrab, "tried to grab after being mapped");
                 return Ok(None);
             }
 
@@ -2046,26 +2058,15 @@ impl PopupSurface {
 
         match res {
             Ok(Some((seat, serial))) => {
-                let popups = &state.xdg_shell_state().known_popups;
-                if let Some(popup) = popups.iter().find(|handle| handle.wl_surface == *surface) {
-                    let popup = popup.clone();
-                    XdgShellHandler::grab(state, popup, seat, serial);
-                } else {
-                    error!("surface missing from known popups");
-                }
+                XdgShellHandler::grab(state, popup, seat, serial);
             }
             Ok(None) => (),
             Err((error, msg)) => {
-                let popups = &state.xdg_shell_state().known_popups;
-                if let Some(popup) = popups.iter().find(|handle| handle.wl_surface == *surface) {
-                    let data = popup
-                        .shell_surface
-                        .data::<self::handlers::XdgShellSurfaceUserData>()
-                        .unwrap();
-                    data.xdg_surface.post_error(error, msg);
-                } else {
-                    error!("surface missing from known popups");
-                }
+                let data = popup
+                    .shell_surface
+                    .data::<self::handlers::XdgShellSurfaceUserData>()
+                    .unwrap();
+                data.xdg_surface.post_error(error, msg);
             }
         }
     }
@@ -2179,5 +2180,200 @@ impl From<PopupConfigure> for Configure {
     #[inline]
     fn from(configure: PopupConfigure) -> Self {
         Configure::Popup(configure)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+
+    use wayland_server::backend::{ClientData, ClientId, DisconnectReason};
+    use wayland_server::{Client, Display};
+
+    use super::*;
+    use crate::input::{SeatHandler, SeatState};
+    use crate::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+
+    struct TestState {
+        compositor: CompositorState,
+        xdg: XdgShellState,
+        seat: SeatState<Self>,
+        grabs: usize,
+        popups_destroyed: usize,
+    }
+
+    #[derive(Default)]
+    struct TestClient {
+        compositor: CompositorClientState,
+    }
+
+    impl ClientData for TestClient {
+        fn initialized(&self, _: ClientId) {}
+        fn disconnected(&self, _: ClientId, _: DisconnectReason) {}
+    }
+
+    impl CompositorHandler for TestState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClient>().unwrap().compositor
+        }
+        fn commit(&mut self, _: &wl_surface::WlSurface) {}
+    }
+
+    impl crate::wayland::pointer_constraints::PointerConstraintsHandler for TestState {
+        fn new_constraint(&mut self, _: &wl_surface::WlSurface, _: &crate::input::pointer::PointerHandle<Self>) {}
+        fn cursor_position_hint(
+            &mut self,
+            _: &wl_surface::WlSurface,
+            _: &crate::input::pointer::PointerHandle<Self>,
+            _: crate::utils::Point<f64, crate::utils::Logical>,
+        ) {
+        }
+    }
+
+    impl SeatHandler for TestState {
+        type KeyboardFocus = wl_surface::WlSurface;
+        type PointerFocus = wl_surface::WlSurface;
+        type TouchFocus = wl_surface::WlSurface;
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.seat
+        }
+    }
+
+    impl XdgShellHandler for TestState {
+        fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+            &mut self.xdg
+        }
+        fn new_toplevel(&mut self, _: ToplevelSurface) {}
+        fn new_popup(&mut self, _: PopupSurface, _: PositionerState) {}
+        fn popup_destroyed(&mut self, _: PopupSurface) {
+            self.popups_destroyed += 1;
+        }
+        fn grab(&mut self, _: PopupSurface, _: wl_seat::WlSeat, _: Serial) {
+            self.grabs += 1;
+        }
+        fn reposition_request(&mut self, _: PopupSurface, _: PositionerState, _: u32) {}
+    }
+
+    crate::delegate_dispatch2!(TestState);
+
+    fn msg(buf: &mut Vec<u8>, obj: u32, opcode: u16, words: &[u32]) {
+        let size = (8 + words.len() * 4) as u32;
+        buf.extend_from_slice(&obj.to_ne_bytes());
+        buf.extend_from_slice(&((size << 16) | u32::from(opcode)).to_ne_bytes());
+        for &w in words {
+            buf.extend_from_slice(&w.to_ne_bytes());
+        }
+    }
+
+    fn bind_msg(buf: &mut Vec<u8>, registry: u32, name: u32, iface: &str, version: u32, new_id: u32) {
+        let bytes = iface.as_bytes();
+        let len = (bytes.len() + 1) as u32;
+        let padded = ((len as usize) + 3) & !3;
+        let size = (8 + 4 + 4 + padded + 4 + 4) as u32;
+        buf.extend_from_slice(&registry.to_ne_bytes());
+        buf.extend_from_slice(&(size << 16).to_ne_bytes()); // opcode 0 = wl_registry.bind
+        buf.extend_from_slice(&name.to_ne_bytes());
+        buf.extend_from_slice(&len.to_ne_bytes());
+        buf.extend_from_slice(bytes);
+        buf.resize(buf.len() + (padded - bytes.len()), 0);
+        buf.extend_from_slice(&version.to_ne_bytes());
+        buf.extend_from_slice(&new_id.to_ne_bytes());
+    }
+
+    #[derive(Clone, Default)]
+    struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+        type Writer = LogSink;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn commit_after_popup_destroy_does_not_log_missing_popup() {
+        let sink = LogSink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(sink.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut display = Display::<TestState>::new().unwrap();
+            let mut dh = display.handle();
+            let compositor = CompositorState::new::<TestState>(&dh);
+            let xdg = XdgShellState::new::<TestState>(&dh);
+            let mut seat_state = SeatState::new();
+            let mut seat = seat_state.new_wl_seat(&dh, "seat0");
+            seat.add_pointer();
+            let mut state = TestState {
+                compositor,
+                xdg,
+                seat: seat_state,
+                grabs: 0,
+                popups_destroyed: 0,
+            };
+
+            let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+            dh.insert_client(server_sock, Arc::new(TestClient::default())).unwrap();
+
+            let mut wire = Vec::new();
+            // wl_display#1.get_registry(2)
+            msg(&mut wire, 1, 1, &[2]);
+            // Bind wl_compositor (global 1 -> id 3), xdg_wm_base (global 3 -> id 4), wl_seat (global 4 -> id 5)
+            // (global 2 is wl_subcompositor, created by CompositorState::new).
+            bind_msg(&mut wire, 2, 1, "wl_compositor", 4, 3);
+            bind_msg(&mut wire, 2, 3, "xdg_wm_base", 2, 4);
+            bind_msg(&mut wire, 2, 4, "wl_seat", 5, 5);
+            // Parent toplevel: wl_surface#6, xdg_surface#7, xdg_toplevel#8
+            msg(&mut wire, 3, 0, &[6]); // create_surface
+            msg(&mut wire, 4, 2, &[7, 6]); // get_xdg_surface
+            msg(&mut wire, 7, 1, &[8]); // get_toplevel
+            // Positioner#9: set_size(100, 100), set_anchor_rect(0, 0, 10, 10)
+            msg(&mut wire, 4, 1, &[9]); // create_positioner
+            msg(&mut wire, 9, 1, &[100, 100]); // set_size
+            msg(&mut wire, 9, 2, &[0, 0, 10, 10]); // set_anchor_rect
+            // Popup 1: wl_surface#10, xdg_surface#11, xdg_popup#12 -> grab -> destroy -> commit wl_surface#10
+            msg(&mut wire, 3, 0, &[10]); // create_surface
+            msg(&mut wire, 4, 2, &[11, 10]); // get_xdg_surface
+            msg(&mut wire, 11, 2, &[12, 7, 9]); // get_popup(id=12, parent=7, positioner=9)
+            msg(&mut wire, 12, 1, &[5, 1]); // xdg_popup.grab(seat=5, serial=1)
+            msg(&mut wire, 12, 0, &[]); // xdg_popup.destroy()
+            msg(&mut wire, 10, 6, &[]); // wl_surface.commit() after popup destroyed
+            // Popup 2 (live): wl_surface#13, xdg_surface#14, xdg_popup#15 -> grab -> commit
+            msg(&mut wire, 3, 0, &[13]);
+            msg(&mut wire, 4, 2, &[14, 13]);
+            msg(&mut wire, 14, 2, &[15, 7, 9]);
+            msg(&mut wire, 15, 1, &[5, 2]);
+            msg(&mut wire, 13, 6, &[]);
+
+            client_sock.write_all(&wire).unwrap();
+            display.dispatch_clients(&mut state).unwrap();
+            display.flush_clients().unwrap();
+
+            assert_eq!(state.popups_destroyed, 1);
+            assert_eq!(state.grabs, 1, "only the live popup must trigger grab");
+        });
+
+        let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("surface missing from known popups"),
+            "unexpected error log:\n{logs}"
+        );
     }
 }
