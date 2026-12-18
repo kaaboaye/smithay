@@ -493,9 +493,20 @@ impl X11Surface {
                     .width(rect.size.w as u32)
                     .height(rect.size.h as u32)
                     .border_width(0);
+                // The frame is resized before the window in it, and Xwayland may commit the frame's contents in
+                // between (it does whenever it runs out of requests or time): the part of the larger frame that the
+                // window does not cover yet has nothing drawn in it and shows black for a frame. Commits are held
+                // back until both are resized, unless a sync request holds them back already.
+                let hold = state.pending_sync_wait_value.is_none() && logical_rect.size != state.last_configure.size;
+                if hold {
+                    self.request_allow_commits(&conn, state, false)?;
+                }
                 conn.configure_window(frame, &aux)?;
                 conn.configure_window(self.window, &win_aux)?;
                 send_configure_notify(&conn, &self.window, rect, false)?;
+                if hold {
+                    self.request_allow_commits(&conn, state, true)?;
+                }
             } else {
                 conn.configure_window(self.window, &aux)?;
             }
@@ -844,14 +855,7 @@ impl X11Surface {
             .upgrade()
             .ok_or(ConnectionError::UnknownError)
             .and_then(|conn| {
-                let window = state.mapped_onto.unwrap_or(self.window);
-                conn.change_property32(
-                    PropMode::REPLACE,
-                    window,
-                    self.atoms._XWAYLAND_ALLOW_COMMITS,
-                    AtomEnum::CARDINAL,
-                    &[if allow_commits { 1 } else { 0 }],
-                )?;
+                self.request_allow_commits(&conn, state, allow_commits)?;
                 conn.flush()?;
                 Ok(())
             });
@@ -862,6 +866,24 @@ impl X11Surface {
                 self.window,
             );
         }
+    }
+
+    /// Like [`Self::set_allow_commits`], without flushing the connection.
+    fn request_allow_commits(
+        &self,
+        conn: &RustConnection,
+        state: &SharedSurfaceState,
+        allow_commits: bool,
+    ) -> Result<(), ConnectionError> {
+        let window = state.mapped_onto.unwrap_or(self.window);
+        conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            self.atoms._XWAYLAND_ALLOW_COMMITS,
+            AtomEnum::CARDINAL,
+            &[if allow_commits { 1 } else { 0 }],
+        )?;
+        Ok(())
     }
 
     /// Finishes an in-flight sync request.
