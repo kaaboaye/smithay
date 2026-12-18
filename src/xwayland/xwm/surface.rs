@@ -163,6 +163,8 @@ pub(crate) struct SharedSurfaceState {
     pending_configure: Option<Rectangle<i32, Logical>>,
     // Configure update deferred while a sync request is in progress.
     buffered_configure: Option<Rectangle<i32, Logical>>,
+    // The compositor explicitly held commits back via `_XWAYLAND_ALLOW_COMMITS = 0`.
+    commits_held: bool,
 
     title: String,
     class: String,
@@ -370,6 +372,7 @@ impl X11Surface {
                 pending_sync_wait_value: None,
                 pending_configure: None,
                 buffered_configure: None,
+                commits_held: false,
                 mapped_onto: None,
                 last_configure: geometry,
                 override_redirect,
@@ -497,7 +500,9 @@ impl X11Surface {
                 // between (it does whenever it runs out of requests or time): the part of the larger frame that the
                 // window does not cover yet has nothing drawn in it and shows black for a frame. Commits are held
                 // back until both are resized, unless a sync request holds them back already.
-                let hold = state.pending_sync_wait_value.is_none() && logical_rect.size != state.last_configure.size;
+                let hold = state.pending_sync_wait_value.is_none()
+                    && !state.commits_held
+                    && logical_rect.size != state.last_configure.size;
                 if hold {
                     self.request_allow_commits(&conn, state, false)?;
                 }
@@ -863,6 +868,27 @@ impl X11Surface {
         self.finish_pending_sync(&mut self.state.lock().unwrap());
     }
 
+    /// Tells Xwayland whether it may commit new buffers for this window (`_XWAYLAND_ALLOW_COMMITS`).
+    ///
+    /// While commits are held back (`false`), X11 drawing still updates the window's pixmap, and once allowed again
+    /// (`true`) Xwayland commits the result in one buffer. While a `_NET_WM_SYNC_REQUEST` is in flight, sync
+    /// requests keep commits held back until the client acknowledges or times out.
+    pub fn set_commits_allowed(&self, allowed: bool) -> Result<(), X11SurfaceError> {
+        let mut state = self.state.lock().unwrap();
+        let held = !allowed;
+        if state.commits_held == held {
+            return Ok(());
+        }
+        state.commits_held = held;
+        if state.pending_sync_wait_value.is_none() {
+            if let Some(conn) = self.conn.upgrade() {
+                self.request_allow_commits(&conn, &state, allowed)?;
+                conn.flush()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Tells the X server to enable/disable commits on the window's underlying wl_surface.
     fn set_allow_commits(&self, state: &SharedSurfaceState, allow_commits: bool) {
         let result = self
@@ -911,7 +937,9 @@ impl X11Surface {
             state.last_configure = pending_configure;
         }
         self.destroy_sync_timeout(state);
-        self.set_allow_commits(state, true);
+        if !state.commits_held {
+            self.set_allow_commits(state, true);
+        }
     }
 
     /// Returns the associated wl_surface.
