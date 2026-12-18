@@ -117,7 +117,7 @@ where
                         attributes.server_pending = Some(current);
                     }
                     let current_capabilities = &mut attributes.server_pending.as_mut().unwrap().capabilities;
-                    current_capabilities.replace(default_capabilities.capabilities.iter().copied());
+                    *current_capabilities = *default_capabilities;
 
                     initial
                 });

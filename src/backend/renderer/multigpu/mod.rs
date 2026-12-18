@@ -300,6 +300,15 @@ impl<A: GraphicsApi> GpuManager<A> {
             return Err(Error::NoDevice(*device));
         }
 
+        if self.devices.len() == 1 {
+            return Ok(MultiRenderer {
+                render: &mut self.devices[0],
+                target: None,
+                other_renderers: Vec::new(),
+                span: tracing::Span::current(),
+            });
+        }
+
         let (mut render, others) = self
             .devices
             .iter_mut()

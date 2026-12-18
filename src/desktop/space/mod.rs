@@ -426,18 +426,11 @@ impl<E: SpaceElement + PartialEq> Space<E> {
     pub fn refresh(&mut self) {
         self.elements.retain(|e| e.alive());
 
-        let outputs = self
-            .outputs
-            .iter()
-            .cloned()
-            .map(|o| {
-                let geo = self.output_geometry(&o).unwrap_or_else(Rectangle::zero);
-                (o, geo)
-            })
-            .collect::<Vec<_>>();
+        let space_id = self.id;
+        let outputs = &self.outputs;
         for e in &mut self.elements {
             e.outputs.retain(|output, _| {
-                if !outputs.iter().any(|(o, _)| o == output) {
+                if !outputs.contains(output) {
                     e.element.output_leave(output);
                     false
                 } else {
@@ -446,7 +439,22 @@ impl<E: SpaceElement + PartialEq> Space<E> {
             });
 
             let bbox = e.bbox();
-            for (output, output_geometry) in &outputs {
+            for output in outputs {
+                let transform: Transform = output.current_transform();
+                let location = output_location(space_id, output);
+                let output_geometry = output
+                    .current_mode()
+                    .map(|mode| {
+                        Rectangle::new(
+                            location,
+                            transform
+                                .transform_size(mode.size)
+                                .to_f64()
+                                .to_logical(output.current_scale().fractional_scale())
+                                .to_i32_ceil(),
+                        )
+                    })
+                    .unwrap_or_else(Rectangle::zero);
                 // Check if the bounding box of the toplevel intersects with the output
                 if let Some(mut overlap) = output_geometry.intersection(bbox) {
                     // output_enter expects the overlap to be relative to the element
@@ -462,7 +470,7 @@ impl<E: SpaceElement + PartialEq> Space<E> {
         }
 
         self.elements.iter().for_each(|e| e.element.refresh());
-        for (output, _) in outputs {
+        for output in outputs {
             output.cleanup();
         }
     }

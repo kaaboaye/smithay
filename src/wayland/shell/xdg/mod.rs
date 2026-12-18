@@ -134,7 +134,7 @@ use crate::wayland::compositor::Cacheable;
 use crate::wayland::compositor::{self, BufferAssignment, SurfaceAttributes};
 use crate::wayland::shell::xdg::dialog::ToplevelDialogHint;
 use std::cmp::min;
-use std::{collections::HashSet, fmt::Debug, sync::Mutex};
+use std::{fmt::Debug, sync::Mutex};
 
 use tracing::{error, trace, trace_span};
 use wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1;
@@ -276,7 +276,18 @@ macro_rules! xdg_role {
             /// state is [`Some`] in that it also checks if a current pending
             /// state is different from the [`current_server_state`](#method.current_server_state).
             pub fn has_pending_changes(&self) -> bool {
-                self.server_pending.as_ref().map(|s| *s != self.current_server_state()).unwrap_or(false)
+                let Some(pending) = self.server_pending.as_ref() else {
+                    return false;
+                };
+                match self
+                    .pending_configures
+                    .last()
+                    .map(|c| &c.state)
+                    .or_else(|| self.last_acked.as_ref().map(|c| &c.state))
+                {
+                    Some(current) => pending != current,
+                    None => *pending != <$state>::default(),
+                }
             }
 
             /// Returns a list of configures sent to, but not yet acknowledged by the client.
@@ -907,15 +918,22 @@ impl Clone for ToplevelState {
 /// having the same `xdg_toplevel::State` multiple times
 /// and simplifies setting and un-setting a particularly
 /// `xdg_toplevel::State`
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ToplevelStateSet {
-    states: Vec<xdg_toplevel::State>,
+    bits: u64,
 }
 
 impl ToplevelStateSet {
+    #[inline]
+    fn bit(state: xdg_toplevel::State) -> u64 {
+        let n = state as u32;
+        assert!(n < 64, "xdg_toplevel::State discriminant {n} out of u64 bitmask range");
+        1u64 << n
+    }
+
     /// Returns `true` if the states contains a state.
     pub fn contains(&self, state: xdg_toplevel::State) -> bool {
-        self.states.contains(&state)
+        self.bits & Self::bit(state) != 0
     }
 
     /// Adds a state to the states.
@@ -924,10 +942,11 @@ impl ToplevelStateSet {
     ///
     /// If the states did have this state present, `false` is returned.
     pub fn set(&mut self, state: xdg_toplevel::State) -> bool {
-        if self.contains(state) {
+        let mask = Self::bit(state);
+        if self.bits & mask != 0 {
             false
         } else {
-            self.states.push(state);
+            self.bits |= mask;
             true
         }
     }
@@ -935,22 +954,36 @@ impl ToplevelStateSet {
     /// Removes a state from the states. Returns whether the state was
     /// present in the states.
     pub fn unset(&mut self, state: xdg_toplevel::State) -> bool {
-        if !self.contains(state) {
+        let mask = Self::bit(state);
+        if self.bits & mask == 0 {
             false
         } else {
-            self.states.retain(|s| *s != state);
+            self.bits &= !mask;
             true
         }
     }
 
+    fn to_vec(self) -> Vec<xdg_toplevel::State> {
+        let mut bits = self.bits;
+        let mut out = Vec::with_capacity(bits.count_ones() as usize);
+        while bits != 0 {
+            let b = bits.trailing_zeros();
+            bits &= bits - 1;
+            if let Ok(state) = xdg_toplevel::State::try_from(b) {
+                out.push(state);
+            }
+        }
+        out
+    }
+
     /// Filter the states according to the provided version
     /// of the [`XdgToplevel`]
-    pub(crate) fn into_filtered_states(mut self, version: u32) -> Vec<xdg_toplevel::State> {
+    pub(crate) fn into_filtered_states(self, version: u32) -> Vec<xdg_toplevel::State> {
         let constrained_supported = version >= XDG_TOPLEVEL_STATE_CONSTRAINED_SINCE;
 
         // If constrained is supported, everything is, so we can just return
         if constrained_supported {
-            return self.states;
+            return self.to_vec();
         }
 
         fn version_needed_for_state(state: &xdg_toplevel::State) -> u32 {
@@ -968,10 +1001,9 @@ impl ToplevelStateSet {
             }
         }
 
-        self.states
-            .retain(|state| version >= version_needed_for_state(state));
-
-        self.states
+        let mut states = self.to_vec();
+        states.retain(|state| version >= version_needed_for_state(state));
+        states
     }
 }
 
@@ -980,27 +1012,37 @@ impl IntoIterator for ToplevelStateSet {
     type IntoIter = std::vec::IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.states.into_iter()
+        self.to_vec().into_iter()
     }
 }
 
 impl From<ToplevelStateSet> for Vec<xdg_toplevel::State> {
     #[inline]
     fn from(states: ToplevelStateSet) -> Self {
-        states.states
+        states.to_vec()
     }
 }
 
 /// Container holding the [`xdg_toplevel::WmCapabilities`] for a toplevel
-#[derive(Debug, Default, PartialEq, Eq, Clone)]
+#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
 pub struct WmCapabilitySet {
-    capabilities: HashSet<xdg_toplevel::WmCapabilities>,
+    bits: u32,
 }
 
 impl WmCapabilitySet {
+    #[inline]
+    fn bit(capability: xdg_toplevel::WmCapabilities) -> u32 {
+        let n = capability as u32;
+        assert!(
+            n < 32,
+            "xdg_toplevel::WmCapabilities discriminant {n} out of u32 bitmask range"
+        );
+        1u32 << n
+    }
+
     /// Returns `true` if the set contains a capability.
     pub fn contains(&self, capability: xdg_toplevel::WmCapabilities) -> bool {
-        self.capabilities.contains(&capability)
+        self.bits & Self::bit(capability) != 0
     }
 
     /// Adds a capability to the set.
@@ -1009,24 +1051,48 @@ impl WmCapabilitySet {
     ///
     /// If the set did have this capability present, `false` is returned.
     pub fn set(&mut self, capability: xdg_toplevel::WmCapabilities) -> bool {
-        self.capabilities.insert(capability)
+        let mask = Self::bit(capability);
+        if self.bits & mask != 0 {
+            false
+        } else {
+            self.bits |= mask;
+            true
+        }
     }
 
     /// Removes a capability from the set. Returns whether the capability was
     /// present in the set.
     pub fn unset(&mut self, capability: xdg_toplevel::WmCapabilities) -> bool {
-        self.capabilities.remove(&capability)
+        let mask = Self::bit(capability);
+        if self.bits & mask == 0 {
+            false
+        } else {
+            self.bits &= !mask;
+            true
+        }
     }
 
     /// Replace all capabilities in this set
     pub fn replace(&mut self, capabilities: impl IntoIterator<Item = xdg_toplevel::WmCapabilities>) {
-        self.capabilities.clear();
-        self.capabilities.extend(capabilities);
+        self.bits = 0;
+        for cap in capabilities {
+            self.set(cap);
+        }
     }
 
     /// Returns the raw [`xdg_toplevel::WmCapabilities`] stored in this set
-    pub fn capabilities(&self) -> impl Iterator<Item = &xdg_toplevel::WmCapabilities> {
-        self.capabilities.iter()
+    pub fn capabilities(&self) -> impl Iterator<Item = xdg_toplevel::WmCapabilities> {
+        let mut bits = self.bits;
+        std::iter::from_fn(move || {
+            while bits != 0 {
+                let b = bits.trailing_zeros();
+                bits &= bits - 1;
+                if let Ok(cap) = xdg_toplevel::WmCapabilities::try_from(b) {
+                    return Some(cap);
+                }
+            }
+            None
+        })
     }
 }
 
@@ -1036,8 +1102,11 @@ where
 {
     #[inline]
     fn from(capabilities: T) -> Self {
-        let capabilities = capabilities.into_iter().collect();
-        Self { capabilities }
+        let mut set = Self::default();
+        for cap in capabilities {
+            set.set(cap);
+        }
+        set
     }
 }
 
@@ -1653,7 +1722,7 @@ impl ToplevelSurface {
                 let default_capabilities = &state.xdg_shell_state().default_capabilities;
                 role.server_pending = Some(Default::default());
                 let current_capabilities = &mut role.server_pending.as_mut().unwrap().capabilities;
-                current_capabilities.replace(default_capabilities.capabilities.iter().copied());
+                *current_capabilities = *default_capabilities;
             }
 
             None
@@ -2375,5 +2444,53 @@ mod tests {
             !logs.contains("surface missing from known popups"),
             "unexpected error log:\n{logs}"
         );
+    }
+
+    #[test]
+    fn toplevel_state_set_covers_all_variants() {
+        let mut set = ToplevelStateSet::default();
+        let mut all = Vec::new();
+        for v in 0..1024u32 {
+            if let Ok(state) = xdg_toplevel::State::try_from(v) {
+                assert!(v < 64, "State::{state:?} discriminant {v} exceeds u64 bitmask");
+                assert!(!set.contains(state));
+                assert!(set.set(state));
+                assert!(!set.set(state));
+                assert!(set.contains(state));
+                all.push(state);
+            }
+        }
+        assert!(!all.is_empty());
+        assert_eq!(set.to_vec(), all);
+        for state in all {
+            assert!(set.unset(state));
+            assert!(!set.unset(state));
+            assert!(!set.contains(state));
+        }
+        assert!(set.to_vec().is_empty());
+    }
+
+    #[test]
+    fn wm_capability_set_covers_all_variants() {
+        let mut set = WmCapabilitySet::default();
+        let mut all = Vec::new();
+        for v in 0..1024u32 {
+            if let Ok(cap) = xdg_toplevel::WmCapabilities::try_from(v) {
+                assert!(v < 32, "WmCapabilities::{cap:?} discriminant {v} exceeds u32 bitmask");
+                assert!(!set.contains(cap));
+                assert!(set.set(cap));
+                assert!(!set.set(cap));
+                assert!(set.contains(cap));
+                all.push(cap);
+            }
+        }
+        assert!(!all.is_empty());
+        assert_eq!(set.capabilities().collect::<Vec<_>>(), all);
+        for cap in all {
+            assert!(set.unset(cap));
+            assert!(!set.unset(cap));
+            assert!(!set.contains(cap));
+        }
+        assert_eq!(set.capabilities().count(), 0);
     }
 }

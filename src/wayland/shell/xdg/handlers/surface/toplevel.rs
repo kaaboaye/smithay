@@ -303,7 +303,6 @@ pub fn send_toplevel_configure(
             .state
             .capabilities
             .capabilities()
-            .copied()
             .collect::<Vec<_>>();
         let capabilities = {
             let ptr = capabilities.as_mut_ptr();
