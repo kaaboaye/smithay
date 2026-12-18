@@ -1,5 +1,9 @@
 //! Implementation of the rendering traits using pixman
 
+#[cfg(feature = "wayland_frontend")]
+use crate::backend::allocator::format::get_bpp;
+#[cfg(feature = "wayland_frontend")]
+use std::collections::HashMap;
 use std::sync::{
     Arc, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -119,6 +123,46 @@ struct PixmanImageInner {
     dmabuf: Option<PixmanDmabufMapping>,
     image: Mutex<Image<'static, 'static>>,
     _flipped: bool, /* TODO: What about flipped textures? */
+    /// The memory `image` points into, where the renderer owns it (a copy of a surface's shm buffers). After
+    /// `image`, so that it is dropped later.
+    #[cfg(feature = "wayland_frontend")]
+    pixels: Option<Pixels>,
+}
+
+/// The memory of the copy of a surface's shm buffers ([`PixmanRenderer::import_shm_buffer`]). The copy of a buffer of
+/// another size uses it again if it fits without wasting more than half of it, so that a window that changes its size
+/// back and forth does not take fresh pages (a page fault for each 4 KiB) every time.
+#[cfg(feature = "wayland_frontend")]
+struct Pixels(Vec<u32>);
+
+#[cfg(feature = "wayland_frontend")]
+impl std::fmt::Debug for Pixels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Pixels({} bytes)", self.0.len() * 4)
+    }
+}
+
+#[cfg(feature = "wayland_frontend")]
+impl PixmanImageInner {
+    /// The memory of an image nobody else uses anymore, for another one.
+    fn into_pixels(self) -> Option<Pixels> {
+        let PixmanImageInner { image, pixels, .. } = self;
+        // It points into the pixels.
+        drop(image);
+        pixels
+    }
+}
+
+/// The copies of a surface's shm buffers, by renderer context (all pixman renderers share one).
+#[cfg(feature = "wayland_frontend")]
+type ShmCopies = Mutex<HashMap<ContextId<PixmanTexture>, PixmanImage>>;
+
+/// Lets go of the copy of a surface's buffers, when the surface no longer shows any (it was unmapped).
+#[cfg(feature = "wayland_frontend")]
+pub(crate) fn forget_shm_copies(surface: &SurfaceData) {
+    if let Some(copies) = surface.data_map.get::<ShmCopies>() {
+        copies.lock().unwrap().clear();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +199,8 @@ impl From<pixman::Image<'static, 'static>> for PixmanTexture {
             buffer: None,
             dmabuf: None,
             _flipped: false,
+            #[cfg(feature = "wayland_frontend")]
+            pixels: None,
             image: Mutex::new(image),
         })))
     }
@@ -793,6 +839,8 @@ impl PixmanRenderer {
             }),
             image: Mutex::new(image),
             _flipped: false,
+            #[cfg(feature = "wayland_frontend")]
+            pixels: None,
         })))
     }
 
@@ -929,6 +977,8 @@ impl ImportMem for PixmanRenderer {
             dmabuf: None,
             image: Mutex::new(image),
             _flipped: flipped,
+            #[cfg(feature = "wayland_frontend")]
+            pixels: None,
         }))))
     }
 
@@ -1133,13 +1183,23 @@ impl ImportEgl for PixmanRenderer {
 
 #[cfg(feature = "wayland_frontend")]
 impl ImportMemWl for PixmanRenderer {
+    /// With a `surface`, copies the buffer's contents into an image of the renderer's own, kept for the surface: the
+    /// following buffers of the same size and format only copy their `damage` into it, like the
+    /// [`GlesRenderer`](super::gles::GlesRenderer) uploads into its texture. The texture then stays valid when the
+    /// client gets the buffer back and draws into it again (see
+    /// [`RendererSurfaceState::release_shm_buffer`](crate::backend::renderer::utils::RendererSurfaceState::release_shm_buffer)).
+    ///
+    /// Without, the image reads from the buffer itself, which has to stay attached as long as it is drawn.
     #[profiling::function]
     fn import_shm_buffer(
         &mut self,
         buffer: &wl_buffer::WlBuffer,
-        _surface: Option<&SurfaceData>,
-        _damage: &[Rectangle<i32, BufferCoords>],
+        surface: Option<&SurfaceData>,
+        damage: &[Rectangle<i32, BufferCoords>],
     ) -> Result<PixmanTexture, PixmanError> {
+        if let Some(surface) = surface {
+            return self.copy_shm_buffer(buffer, surface, damage);
+        }
         let image = shm::with_buffer_contents(buffer, |ptr, len, data| {
             let format = FormatCode::try_from(
                 shm::shm_format_to_fourcc(data.format)
@@ -1175,7 +1235,125 @@ impl ImportMemWl for PixmanRenderer {
             dmabuf: None,
             image: Mutex::new(image),
             _flipped: false,
+            pixels: None,
         }))))
+    }
+}
+
+#[cfg(feature = "wayland_frontend")]
+impl PixmanRenderer {
+    /// See [`ImportMemWl::import_shm_buffer`].
+    fn copy_shm_buffer(
+        &mut self,
+        buffer: &wl_buffer::WlBuffer,
+        surface: &SurfaceData,
+        damage: &[Rectangle<i32, BufferCoords>],
+    ) -> Result<PixmanTexture, PixmanError> {
+        let id = self.context_id();
+        let mut copies = surface
+            .data_map
+            .get_or_insert_threadsafe(ShmCopies::default)
+            .lock()
+            .unwrap();
+        let texture = shm::with_buffer_contents(buffer, |ptr, len, data| {
+            let fourcc =
+                shm::shm_format_to_fourcc(data.format).ok_or(PixmanError::UnsupportedWlPixelFormat(data.format))?;
+            let format =
+                FormatCode::try_from(fourcc).map_err(|_| PixmanError::UnsupportedWlPixelFormat(data.format))?;
+
+            let expected_len = (data.offset + data.stride * data.height) as usize;
+            if len < expected_len {
+                return Err(PixmanError::IncompleteBuffer {
+                    expected: expected_len,
+                    actual: len,
+                });
+            }
+
+            let src = unsafe {
+                // SAFETY: We only read from this image, and only within this closure, while the pool is mapped and
+                // guarded against SIGBUS, so it is safe to cast the ptr to *mut
+                Image::from_raw_mut(
+                    format,
+                    data.width as usize,
+                    data.height as usize,
+                    ptr.offset(data.offset as isize) as *mut u32,
+                    data.stride as usize,
+                    false,
+                )
+            }
+            .map_err(|_| PixmanError::ImportFailed)?;
+
+            let size = (data.width as usize, data.height as usize);
+            let fits = |image: &PixmanImage| {
+                let image = image.0.image.lock().unwrap();
+                // `FormatCode` has no `PartialEq`, but no fields either.
+                (image.width(), image.height()) == size
+                    && std::mem::discriminant(&image.format()) == std::mem::discriminant(&format)
+            };
+            let (image, full) = match copies.remove(&id) {
+                Some(image) if fits(&image) => (image, damage.is_empty()),
+                old => {
+                    let bytes_per_pixel =
+                        get_bpp(fourcc).ok_or(PixmanError::UnsupportedWlPixelFormat(data.format))? / 8;
+                    let stride_words = (size.0 * bytes_per_pixel).div_ceil(4);
+                    let words = stride_words * size.1;
+                    // The memory of the surface's last copy, if that was the last user of it, and it fits without
+                    // wasting more than half of it.
+                    let mut pixels = old
+                        .and_then(|old| Arc::try_unwrap(old.0).ok())
+                        .and_then(PixmanImageInner::into_pixels)
+                        .filter(|pixels| pixels.0.len() >= words && pixels.0.len() <= words * 2)
+                        // calloc: memory fresh from the kernel needs no pass to zero it.
+                        .unwrap_or_else(|| Pixels(vec![0; words]));
+                    let image = unsafe {
+                        // SAFETY: `pixels` holds at least `stride_words * height` words, and lives in the same
+                        // `PixmanImageInner`, dropped after the image.
+                        Image::from_raw_mut(
+                            format,
+                            size.0,
+                            size.1,
+                            pixels.0.as_mut_ptr(),
+                            stride_words * 4,
+                            false,
+                        )
+                    }
+                    .map_err(|_| PixmanError::ImportFailed)?;
+                    let image = PixmanImage(Arc::new(PixmanImageInner {
+                        buffer: None,
+                        dmabuf: None,
+                        image: Mutex::new(image),
+                        _flipped: false,
+                        pixels: Some(pixels),
+                    }));
+                    (image, true)
+                }
+            };
+            copies.insert(id.clone(), image.clone());
+
+            let buffer_rect = Rectangle::from_size(Size::from((data.width, data.height)));
+            let mut dst = image.0.image.lock().unwrap();
+            let mut copy = |rect: Rectangle<i32, BufferCoords>| {
+                dst.composite32(
+                    Operation::Src,
+                    &src,
+                    None,
+                    rect.loc.into(),
+                    (0, 0),
+                    rect.loc.into(),
+                    rect.size.into(),
+                )
+            };
+            if full {
+                copy(buffer_rect);
+            } else {
+                for rect in damage.iter().filter_map(|rect| rect.intersection(buffer_rect)) {
+                    copy(rect);
+                }
+            }
+            drop(dst);
+            std::result::Result::<_, PixmanError>::Ok(image)
+        })??;
+        Ok(PixmanTexture(texture))
     }
 }
 
@@ -1361,6 +1539,8 @@ mod tests {
             }),
             image: Mutex::new(image),
             _flipped: false,
+            #[cfg(feature = "wayland_frontend")]
+            pixels: None,
         }))
     }
 

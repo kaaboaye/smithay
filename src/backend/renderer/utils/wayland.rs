@@ -181,6 +181,9 @@ impl RendererSurfaceState {
             }
             Some(BufferAssignment::Removed) => {
                 self.reset();
+                // Nothing to show anymore: the pixman renderer's copy of the last buffer can go.
+                #[cfg(feature = "renderer_pixman")]
+                crate::backend::renderer::pixman::forget_shm_copies(states);
                 return;
             }
             None => {}
