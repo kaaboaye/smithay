@@ -449,6 +449,13 @@ impl DrmSurface {
         }
     }
 
+    pub(super) fn try_async_flip(&self, config: &PlaneConfig<'_>) -> bool {
+        match &*self.internal {
+            DrmSurfaceInternal::Atomic(surf) => surf.try_async_flip(config).unwrap_or(false),
+            DrmSurfaceInternal::Legacy(_) => false,
+        }
+    }
+
     /// Returns a set of available planes for this surface
     pub fn planes(&self) -> &Planes {
         &self.planes

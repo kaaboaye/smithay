@@ -2443,6 +2443,13 @@ where
     /// `user_data` can be used to attach some data to a specific buffer and later retrieved with [`DrmCompositor::frame_submitted`]
     #[profiling::function]
     pub fn queue_frame(&mut self, user_data: U) -> FrameResult<(), A, F> {
+        self.queue_frame_with_tearing(user_data, false).map(drop)
+    }
+
+    /// Like [Self::queue_frame], but optionally allow tearing for an immediate primary
+    /// plane update. Returns true only if the kernel accepted an asynchronous flip.
+    /// Deferred frames, modesets and rejected requests use normal synchronized flips.
+    pub fn queue_frame_with_tearing(&mut self, user_data: U, allow: bool) -> FrameResult<bool, A, F> {
         if !self.surface.is_active() {
             return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
         }
@@ -2470,9 +2477,9 @@ where
             user_data,
         });
         if self.pending_frame.is_none() {
-            self.submit()?;
+            return self.submit(allow);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Commits the current frame for scan-out.
@@ -2542,14 +2549,40 @@ where
     }
 
     #[profiling::function]
-    fn submit(&mut self) -> FrameResult<(), A, F> {
+    fn submit(&mut self, allow: bool) -> FrameResult<bool, A, F> {
         let QueuedFrame {
             mut prepared_frame,
             user_data,
         } = self.queued_frame.take().unwrap();
 
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
-        let flip = if self.surface.commit_pending() {
+        let primary = self.surface.plane();
+        let frame = &mut prepared_frame.frame;
+        let asynchronous = allow
+            && allow_partial_update
+            && !self.surface.commit_pending()
+            && frame.planes.iter().all(|(handle, state)| {
+                if *handle == primary {
+                    !state.skip
+                        && state.config.is_some()
+                        && self
+                            .current_frame
+                            .plane_state(primary)
+                            .is_some_and(|old| state.is_compatible(old))
+                } else {
+                    state.skip
+                }
+            })
+            && frame
+                .build_planes(&self.surface, self.supports_fencing, true)
+                .into_iter()
+                .find(|plane| plane.handle == primary)
+                .and_then(|plane| plane.config)
+                .is_some_and(|config| self.surface.try_async_flip(&config));
+
+        let flip = if asynchronous {
+            Ok(())
+        } else if self.surface.commit_pending() {
             prepared_frame
                 .frame
                 .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
@@ -2568,7 +2601,7 @@ where
             });
         }
 
-        res
+        res.map(|()| asynchronous)
     }
 
     fn handle_flip(
@@ -2623,7 +2656,7 @@ where
         if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
             std::mem::swap(&mut frame, &mut self.current_frame);
             if self.queued_frame.is_some() {
-                self.submit()?;
+                self.submit(false)?;
             }
             Ok(Some(user_data))
         } else {

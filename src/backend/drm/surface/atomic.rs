@@ -5,6 +5,7 @@ use drm::control::property::ValueType;
 use drm::control::{
     AtomicCommitFlags, Mode, PlaneType, connector, crtc, dumbbuffer::DumbBuffer, framebuffer, plane, property,
 };
+use drm::{Device as _, DriverCapability};
 
 #[cfg(debug_assertions)]
 use std::collections::HashMap;
@@ -169,6 +170,7 @@ pub struct AtomicDrmSurface {
     crtc: crtc::Handle,
     plane: plane::Handle,
     used_planes: Mutex<HashSet<plane::Handle>>,
+    async_flip: bool,
     prop_mapping: Arc<RwLock<PropMapping>>,
     state: RwLock<State>,
     pending: RwLock<State>,
@@ -210,7 +212,13 @@ impl AtomicDrmSurface {
         };
 
         drop(_guard);
+        let async_flip = matches!(
+            fd.get_driver_capability(DriverCapability::AtomicASyncPageFlip),
+            Ok(1)
+        );
+        debug!(?async_flip, "Atomic asynchronous page flip support");
         let surface = AtomicDrmSurface {
+            async_flip,
             fd,
             active,
             crtc,
@@ -861,6 +869,32 @@ impl AtomicDrmSurface {
         }
 
         result
+    }
+
+    // The primary plane is already active with the same properties. Including even
+    // unchanged cursor properties in this request can make the kernel reject it.
+    pub(super) fn try_async_flip(&self, config: &PlaneConfig<'_>) -> Result<bool, Error> {
+        if !self.async_flip || !self.active.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let mapping = self.prop_mapping.read().unwrap();
+        let mut req = AtomicModeReq::new();
+        req.add_property(
+            self.plane,
+            mapping.plane_prop_handle(self.plane, "FB_ID")?,
+            property::Value::Framebuffer(Some(config.fb)),
+        );
+        if let Some(fence) = config.fence {
+            req.add_property(
+                self.plane,
+                mapping.plane_prop_handle(self.plane, "IN_FENCE_FD")?,
+                property::Value::SignedRange(fence.as_raw_fd() as i64),
+            );
+        }
+        let flags = AtomicCommitFlags::PAGE_FLIP_ASYNC
+            | AtomicCommitFlags::PAGE_FLIP_EVENT
+            | AtomicCommitFlags::NONBLOCK;
+        Ok(self.fd.atomic_commit(flags, req).is_ok())
     }
 
     #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
