@@ -523,8 +523,8 @@ impl<A: GraphicsApi> GpuManager<A> {
                     let mut data_ref = data.lock().unwrap();
                     let data = &mut *data_ref;
                     if data.textures.is_empty() {
-                        // Import a new buffer if available
-                        if let Some(buffer) = data.buffer.as_ref() {
+                        // Import a new buffer if available (and not released early already)
+                        if let Some(buffer) = data.buffer.as_ref().filter(|buffer| !buffer.is_released()) {
                             // We do an optimistic optimization here, so contrary to many much more defensive damage-tracking algorithms,
                             // we only import the most recent set of damage here.
                             // If we need more on rendering - which we cannot know at this point - we will call import_missing later

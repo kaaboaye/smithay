@@ -444,7 +444,8 @@ where
 {
     #[inline]
     fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
-        Some(UnderlyingStorage::Wayland(&self.buffer))
+        // A buffer released early is the client's again: only the texture still has its contents.
+        (!self.buffer.is_released()).then_some(UnderlyingStorage::Wayland(&self.buffer))
     }
 
     #[instrument(level = "trace", skip(frame))]

@@ -2,8 +2,8 @@
 use crate::wayland::drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState};
 use crate::{
     backend::renderer::{
-        ContextId, ErasedContextId, ImportAll, Renderer, Texture, buffer_dimensions, buffer_has_alpha,
-        element::RenderElement,
+        BufferType, ContextId, ErasedContextId, ImportAll, Renderer, Texture, buffer_dimensions,
+        buffer_has_alpha, buffer_type, element::RenderElement,
     },
     utils::{Buffer as BufferCoord, Coordinate, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{
@@ -19,11 +19,14 @@ use crate::{
 use std::{
     any::Any,
     collections::{HashMap, hash_map::Entry},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use super::{CommitCounter, DamageBag, DamageSet, DamageSnapshot, SurfaceView};
-use tracing::{error, instrument, warn};
+use tracing::{error, instrument, trace, warn};
 use wayland_server::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
 
 /// Type stored in WlSurface states data_map
@@ -59,6 +62,8 @@ unsafe impl Sync for RendererSurfaceState {}
 #[derive(Debug)]
 struct InnerBuffer {
     buffer: WlBuffer,
+    /// The client has the buffer back already, see [`RendererSurfaceState::release_shm_buffer`].
+    released: AtomicBool,
     #[cfg(feature = "backend_drm")]
     acquire_point: Option<DrmSyncPoint>,
     #[cfg(feature = "backend_drm")]
@@ -68,7 +73,9 @@ struct InnerBuffer {
 impl Drop for InnerBuffer {
     #[inline]
     fn drop(&mut self) {
-        self.buffer.release();
+        if !*self.released.get_mut() {
+            self.buffer.release();
+        }
         #[cfg(feature = "backend_drm")]
         if let Some(release_point) = &self.release_point {
             if let Err(err) = release_point.signal() {
@@ -90,6 +97,7 @@ impl Buffer {
         Self {
             inner: Arc::new(InnerBuffer {
                 buffer,
+                released: AtomicBool::new(false),
                 #[cfg(feature = "backend_drm")]
                 acquire_point: None,
                 #[cfg(feature = "backend_drm")]
@@ -104,6 +112,7 @@ impl Buffer {
         Self {
             inner: Arc::new(InnerBuffer {
                 buffer,
+                released: AtomicBool::new(false),
                 acquire_point: Some(acquire_point),
                 release_point: Some(release_point),
             }),
@@ -114,6 +123,12 @@ impl Buffer {
     #[allow(dead_code)]
     pub(crate) fn acquire_point(&self) -> Option<&DrmSyncPoint> {
         self.inner.acquire_point.as_ref()
+    }
+
+    /// Whether the client has the buffer back already, while a surface still shows what it held (see
+    /// [`RendererSurfaceState::release_shm_buffer`]). Its contents must not be read anymore.
+    pub fn is_released(&self) -> bool {
+        self.inner.released.load(Ordering::Acquire)
     }
 }
 
@@ -165,10 +180,13 @@ impl RendererSurfaceState {
                 self.buffer_scale = attrs.buffer_scale;
                 self.buffer_transform = attrs.buffer_transform.into();
 
-                if !self.buffer.as_ref().is_some_and(|b| b == buffer) {
+                // The same buffer attached again after it was released early is busy again, and has to be
+                // released again.
+                if !self.buffer.as_ref().is_some_and(|b| b == buffer && !b.is_released()) {
                     self.buffer = Some(Buffer {
                         inner: Arc::new(InnerBuffer {
                             buffer,
+                            released: AtomicBool::new(false),
                             #[cfg(feature = "backend_drm")]
                             acquire_point: syncobj_state.acquire_point.take(),
                             #[cfg(feature = "backend_drm")]
@@ -318,6 +336,35 @@ impl RendererSurfaceState {
     /// Can be used to check if surface is mapped
     pub fn buffer(&self) -> Option<&Buffer> {
         self.buffer.as_ref()
+    }
+
+    /// Gives the client its shm buffer back (`wl_buffer.release`) while the surface keeps showing what it holds,
+    /// so that the client can draw the next frame into the same buffer instead of allocating another one.
+    ///
+    /// Call this only once every renderer that is going to draw the surface has imported the buffer with
+    /// [`import_surface`] (or [`import_surface_tree`]), and only with renderers that copy shm buffers into
+    /// textures of their own (the GLES and pixman renderers do). The buffer's contents must not be read after
+    /// this: a renderer that has no texture yet cannot import it anymore and does not draw the surface until
+    /// its next commit, and [`WaylandSurfaceRenderElement`](crate::backend::renderer::element::surface::WaylandSurfaceRenderElement)s
+    /// no longer offer it as their underlying storage (for example to scan it out from a cursor plane).
+    /// [`buffer`](Self::buffer) still returns it, so the surface still counts as mapped.
+    ///
+    /// Returns whether the buffer was released now. Buffers that are not shm buffers are left alone.
+    pub fn release_shm_buffer(&mut self) -> bool {
+        let Some(buffer) = self.buffer.as_ref() else {
+            return false;
+        };
+        if buffer.is_released() || !matches!(buffer_type(buffer), Some(BufferType::Shm)) {
+            return false;
+        }
+        // Explicit synchronization is for dmabufs only; its release point says when the buffer is free.
+        #[cfg(feature = "backend_drm")]
+        if buffer.inner.release_point.is_some() {
+            return false;
+        }
+        buffer.inner.released.store(true, Ordering::Release);
+        buffer.inner.buffer.release();
+        true
     }
 
     /// Gets a reference to the texture for the specified renderer context
@@ -509,6 +556,12 @@ where
         let buffer_damage = data.damage_since(last_commit.copied());
         if let Entry::Vacant(e) = data.textures.entry(context_id.clone()) {
             if let Some(buffer) = data.buffer.as_ref() {
+                if buffer.is_released() {
+                    // Another renderer imported it, and the client got it back.
+                    trace!("Not importing a buffer released early: {:?}", buffer);
+                    return Ok(());
+                }
+
                 // There is no point in importing a single pixel buffer
                 if matches!(
                     crate::backend::renderer::buffer_type(buffer),
