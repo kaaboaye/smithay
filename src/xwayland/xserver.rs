@@ -479,18 +479,32 @@ impl ClientData for XWaylandClientData {
             error!("Xwayland disconnected: {}", err);
         }
 
-        let mut child = self.child.lock().unwrap().take().unwrap();
-        thread::spawn(move || {
-            if let Ok(status) = child.wait() {
-                if !status.success() {
-                    error!("Xwayland terminated: {}", status);
+        if let Some(mut child) = self.child.lock().unwrap().take() {
+            thread::spawn(move || {
+                if let Ok(status) = child.wait() {
+                    if !status.success() {
+                        error!("Xwayland terminated: {}", status);
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 }
 
 impl XWaylandClientData {
+    /// Creates client data for an Xwayland process managed outside smithay (with no child process to reap).
+    pub fn new_external(user_data: impl FnOnce(&UserDataMap)) -> Self {
+        let data_map = UserDataMap::new();
+        user_data(&data_map);
+        Self {
+            #[cfg(feature = "wayland_frontend")]
+            compositor_state: CompositorClientState::default(),
+            data_map,
+            child: Mutex::new(None),
+            pidfd: None,
+        }
+    }
+
     /// Access user_data map for a xwayland client
     pub fn user_data(&self) -> &UserDataMap {
         &self.data_map
