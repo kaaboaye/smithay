@@ -1822,7 +1822,7 @@ where
                     },
                 );
                 // Synthetic event
-                surface.configure(None).map_err(|err| match err {
+                surface.answer_configure_request().map_err(|err| match err {
                     X11SurfaceError::UnsupportedForOverrideRedirect => unreachable!(),
                     err => err,
                 })?;

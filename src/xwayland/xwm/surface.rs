@@ -545,6 +545,28 @@ impl X11Surface {
         }
     }
 
+    /// Tells the client its geometry with a synthetic ConfigureNotify after a ConfigureRequest, as ICCCM asks of a
+    /// window manager whether or not it granted the request.
+    ///
+    /// Unlike `configure(None)`, this leaves a sync request in flight alone. Clients that size themselves to their
+    /// contents ask for another size after each configure (GTK 3 windows with wrapping text do), and finishing the sync
+    /// then let Xwayland show the new size before the client had drawn it.
+    pub(super) fn answer_configure_request(&self) -> Result<(), X11SurfaceError> {
+        let state = self.state.lock().unwrap();
+        let Some(pending) = state.pending_configure.filter(|_| state.pending_sync_wait_value.is_some()) else {
+            drop(state);
+            return self.configure(None);
+        };
+        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+        let client_scale = self
+            .client_scale
+            .as_ref()
+            .map(|s| s.load(Ordering::Acquire))
+            .unwrap_or(1.);
+        send_configure_notify(&conn, &self.window, pending.to_client_precise_round(client_scale), false)?;
+        Ok(())
+    }
+
     /// Configure the window, syncing with the client's repaint.
     ///
     /// Sends a `_NET_WM_SYNC_REQUEST` message to this window, and configures it, sending a
