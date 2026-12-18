@@ -40,6 +40,8 @@ use super::{DrmScanoutBuffer, ScanoutBuffer};
 pub struct RenderFrameResult<'a, B: Buffer, F: Framebuffer, E> {
     /// If this frame contains any changes and should be submitted
     pub is_empty: bool,
+    /// If the primary plane swapchain buffer was actually rendered with damage in this frame
+    pub primary_plane_rendered: bool,
     /// The render element states of this frame
     pub states: RenderElementStates,
     /// Element for the primary plane
