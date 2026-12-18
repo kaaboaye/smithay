@@ -1,7 +1,10 @@
 use ffi::Gles2;
 
 use super::*;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU8, Ordering},
+};
 
 /// A handle to a GLES texture
 ///
@@ -30,12 +33,15 @@ impl GlesTexture {
         GlesTexture(Arc::new(GlesTextureInternal {
             texture: tex,
             sync: RwLock::default(),
+            has_sync: AtomicBool::new(false),
             format: internal_format,
             has_alpha: !opaque,
             is_external: false,
             y_inverted: false,
             size,
             egl_images: None,
+            min_filter: AtomicU8::new(0),
+            max_filter: AtomicU8::new(0),
             destruction_callback_sender: renderer.gles_cleanup().sender.clone(),
         }))
     }
@@ -89,7 +95,7 @@ impl TextureSync {
         }
     }
 
-    pub(super) fn update_read(&self, gl: &Gles2) {
+    pub(super) fn update_read(&self, gl: &Gles2, has_sync: &AtomicBool) {
         let mut read_sync = self.read_sync.lock().unwrap();
         if let Some(old) = read_sync.take() {
             unsafe {
@@ -98,16 +104,23 @@ impl TextureSync {
             };
         }
         *read_sync = Some(unsafe { gl.FenceSync(ffi::SYNC_GPU_COMMANDS_COMPLETE, 0) });
+        has_sync.store(true, Ordering::Release);
     }
 
-    pub(super) fn wait_for_all(&mut self, gl: &Gles2) {
+    pub(super) fn wait_for_all(&mut self, gl: &Gles2, has_sync: &AtomicBool) {
+        if !has_sync.load(Ordering::Acquire) {
+            return;
+        }
         unsafe {
             wait_for_syncpoint(self.read_sync.get_mut().unwrap(), gl);
             wait_for_syncpoint(self.write_sync.get_mut().unwrap(), gl);
         }
+        if self.read_sync.get_mut().unwrap().is_none() && self.write_sync.get_mut().unwrap().is_none() {
+            has_sync.store(false, Ordering::Release);
+        }
     }
 
-    pub(super) fn update_write(&mut self, gl: &Gles2) {
+    pub(super) fn update_write(&mut self, gl: &Gles2, has_sync: &AtomicBool) {
         let write_sync = self.write_sync.get_mut().unwrap();
         if let Some(old) = write_sync.take() {
             unsafe {
@@ -117,6 +130,7 @@ impl TextureSync {
         }
 
         *write_sync = Some(unsafe { gl.FenceSync(ffi::SYNC_GPU_COMMANDS_COMPLETE, 0) });
+        has_sync.store(true, Ordering::Release);
     }
 }
 
@@ -124,12 +138,15 @@ impl TextureSync {
 pub(super) struct GlesTextureInternal {
     pub(super) texture: ffi::types::GLuint,
     pub(super) sync: RwLock<TextureSync>,
+    pub(super) has_sync: AtomicBool,
     pub(super) format: Option<ffi::types::GLenum>,
     pub(super) has_alpha: bool,
     pub(super) is_external: bool,
     pub(super) y_inverted: bool,
     pub(super) size: Size<i32, BufferCoord>,
     pub(super) egl_images: Option<Vec<EGLImage>>,
+    pub(super) min_filter: AtomicU8,
+    pub(super) max_filter: AtomicU8,
     pub(super) destruction_callback_sender: Sender<CleanupResource>,
 }
 unsafe impl Send for GlesTextureInternal {}
@@ -140,16 +157,18 @@ impl Drop for GlesTextureInternal {
         let _ = self
             .destruction_callback_sender
             .send(CleanupResource::Texture(self.texture));
-        let mut sync = self.sync.write().unwrap();
-        if let Some(sync) = sync.read_sync.get_mut().unwrap().take() {
-            let _ = self
-                .destruction_callback_sender
-                .send(CleanupResource::Sync(sync as *const _));
-        }
-        if let Some(sync) = sync.write_sync.get_mut().unwrap().take() {
-            let _ = self
-                .destruction_callback_sender
-                .send(CleanupResource::Sync(sync as *const _));
+        if self.has_sync.load(Ordering::Acquire) {
+            let mut sync = self.sync.write().unwrap();
+            if let Some(sync) = sync.read_sync.get_mut().unwrap().take() {
+                let _ = self
+                    .destruction_callback_sender
+                    .send(CleanupResource::Sync(sync as *const _));
+            }
+            if let Some(sync) = sync.write_sync.get_mut().unwrap().take() {
+                let _ = self
+                    .destruction_callback_sender
+                    .send(CleanupResource::Sync(sync as *const _));
+            }
         }
         if let Some(images) = self.egl_images.take() {
             for image in images {

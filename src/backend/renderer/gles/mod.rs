@@ -15,8 +15,8 @@ use std::{
     ptr,
     rc::Rc,
     sync::{
-        Arc, Mutex, RwLock, RwLockWriteGuard, TryLockError,
-        atomic::{AtomicBool, AtomicPtr, Ordering},
+        Arc, Mutex, RwLock, RwLockWriteGuard, TryLockError, Weak,
+        atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering},
         mpsc::{self, Sender},
     },
 };
@@ -175,9 +175,8 @@ enum GlesTargetInternal<'a> {
     },
     Texture {
         texture: GlesTexture,
-        sync_lock: RwLockWriteGuard<'a, TextureSync>,
+        sync_lock: Option<RwLockWriteGuard<'a, TextureSync>>,
         fbo: ffi::types::GLuint,
-        destruction_callback_sender: Sender<CleanupResource>,
     },
     Renderbuffer {
         buf: &'a mut GlesRenderbuffer,
@@ -263,21 +262,11 @@ impl GlesTargetInternal<'_> {
 
 impl Drop for GlesTargetInternal<'_> {
     fn drop(&mut self) {
-        match self {
-            GlesTargetInternal::Texture {
-                fbo,
-                destruction_callback_sender,
-                ..
-            } => {
-                let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
-            }
-            GlesTargetInternal::Renderbuffer { buf, fbo, .. } => {
-                let _ = buf
-                    .0
-                    .destruction_callback_sender
-                    .send(CleanupResource::FramebufferObject(*fbo));
-            }
-            _ => {}
+        if let GlesTargetInternal::Renderbuffer { buf, fbo, .. } = self {
+            let _ = buf
+                .0
+                .destruction_callback_sender
+                .send(CleanupResource::FramebufferObject(*fbo));
         }
     }
 }
@@ -407,6 +396,7 @@ pub struct GlesRenderer {
     // caches
     buffers: Vec<GlesBuffer>,
     dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
+    texture_fbos: HashMap<ffi::types::GLuint, (Weak<GlesTextureInternal>, ffi::types::GLuint)>,
     vbos: [ffi::types::GLuint; 2],
     vertices: Vec<f32>,
     non_opaque_damage: Vec<Rectangle<i32, Physical>>,
@@ -438,6 +428,11 @@ pub struct GlesFrame<'frame, 'buffer> {
     size: Size<i32, Physical>,
     tex_program_override: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
     finished: AtomicBool,
+    blend_enabled: Option<bool>,
+    blend_func_valid: bool,
+    current_program: ffi::types::GLuint,
+    solid_matrix_set: bool,
+    active_tex0: bool,
 
     span: EnteredSpan,
 
@@ -748,6 +743,7 @@ impl GlesRenderer {
 
             buffers: Vec::new(),
             dmabuf_cache: std::collections::HashMap::new(),
+            texture_fbos: std::collections::HashMap::new(),
             vertices: Vec::with_capacity(6 * 16),
             non_opaque_damage: Vec::with_capacity(16),
             opaque_damage: Vec::with_capacity(16),
@@ -764,15 +760,43 @@ impl GlesRenderer {
     }
 
     fn bind_texture<'a>(&mut self, texture: &'a GlesTexture) -> Result<GlesTarget<'a>, GlesError> {
+        let needs_sync = self.egl.is_shared() || texture.0.has_sync.load(Ordering::Acquire);
+        let cached_fbo = self.texture_fbos.get(&texture.0.texture).and_then(|(weak, fbo)| {
+            (weak.as_ptr() == Arc::as_ptr(&texture.0) && weak.strong_count() > 0).then_some(*fbo)
+        });
+
+        if let Some(fbo) = cached_fbo {
+            let sync_lock = if needs_sync {
+                unsafe {
+                    self.egl.make_current()?;
+                }
+                let mut guard = texture.0.sync.write().unwrap();
+                guard.wait_for_all(&self.gl, &texture.0.has_sync);
+                Some(guard)
+            } else {
+                None
+            };
+            return Ok(GlesTarget(GlesTargetInternal::Texture {
+                texture: texture.clone(),
+                sync_lock,
+                fbo,
+            }));
+        }
+
         unsafe {
             self.egl.make_current()?;
         }
 
-        let bind = || {
-            let mut sync_lock = texture.0.sync.write().unwrap();
+        let mut bind = || {
+            let sync_lock = if needs_sync {
+                let mut guard = texture.0.sync.write().unwrap();
+                guard.wait_for_all(&self.gl, &texture.0.has_sync);
+                Some(guard)
+            } else {
+                None
+            };
             let mut fbo = 0;
             unsafe {
-                sync_lock.wait_for_all(&self.gl);
                 self.gl.GenFramebuffers(1, &mut fbo as *mut _);
                 self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
 
@@ -805,12 +829,18 @@ impl GlesRenderer {
                     self.gl.DeleteFramebuffers(1, &mut fbo as *mut _);
                     return Err(GlesError::FramebufferBindingError);
                 }
+
+                if let Some((_, old_fbo)) = self
+                    .texture_fbos
+                    .insert(texture.0.texture, (Arc::downgrade(&texture.0), fbo))
+                {
+                    self.gl.DeleteFramebuffers(1, &old_fbo as *const _);
+                }
             }
 
             Ok(GlesTarget(GlesTargetInternal::Texture {
                 texture: texture.clone(),
                 sync_lock,
-                destruction_callback_sender: self.gles_cleanup().sender.clone(),
                 fbo,
             }))
         };
@@ -841,6 +871,17 @@ impl GlesRenderer {
     fn cleanup(&mut self) -> Result<(), GlesError> {
         self.dmabuf_cache.retain(|entry, _tex| !entry.is_gone());
         self.buffers.retain(|buffer| !buffer.0.dmabuf.is_gone());
+        if self.texture_fbos.values().any(|(weak, _)| weak.strong_count() == 0) {
+            let sender = self.gles_cleanup().sender.clone();
+            self.texture_fbos.retain(|_, (weak, fbo)| {
+                if weak.strong_count() > 0 {
+                    true
+                } else {
+                    let _ = sender.send(CleanupResource::FramebufferObject(*fbo));
+                    false
+                }
+            });
+        }
         self.gles_cleanup().cleanup(&self.egl, &self.gl)?;
         Ok(())
     }
@@ -946,12 +987,15 @@ impl ImportMemWl for GlesRenderer {
                         let new = Arc::new(GlesTextureInternal {
                             texture: tex,
                             sync: RwLock::default(),
+                            has_sync: AtomicBool::new(false),
                             format: Some(internal_format),
                             has_alpha,
                             is_external: false,
                             y_inverted: false,
                             size: (width, height).into(),
                             egl_images: None,
+                            min_filter: AtomicU8::new(0),
+                            max_filter: AtomicU8::new(0),
                             destruction_callback_sender: self.gles_cleanup().sender.clone(),
                         });
                         if let Some(cache) = surface_lock.as_mut() {
@@ -961,9 +1005,16 @@ impl ImportMemWl for GlesRenderer {
                     }),
             );
 
-            let mut sync_lock = texture.0.sync.write().unwrap();
+            let is_shared = self.egl.is_shared();
+            let mut sync_lock = if is_shared || texture.0.has_sync.load(Ordering::Acquire) {
+                Some(texture.0.sync.write().unwrap())
+            } else {
+                None
+            };
             unsafe {
-                sync_lock.wait_for_all(&self.gl);
+                if let Some(sync_lock) = sync_lock.as_mut() {
+                    sync_lock.wait_for_all(&self.gl, &texture.0.has_sync);
+                }
                 self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
                 self.gl
                     .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
@@ -1010,10 +1061,14 @@ impl ImportMemWl for GlesRenderer {
                 self.gl.PixelStorei(ffi::UNPACK_ROW_LENGTH, 0);
                 self.gl.BindTexture(ffi::TEXTURE_2D, 0);
 
-                if self.capabilities.contains(&Capability::Fencing) {
-                    sync_lock.update_write(&self.gl);
-                } else if self.egl.is_shared() {
-                    self.gl.Finish();
+                if is_shared {
+                    if self.capabilities.contains(&Capability::Fencing) {
+                        if let Some(sync_lock) = sync_lock.as_mut() {
+                            sync_lock.update_write(&self.gl, &texture.0.has_sync);
+                        }
+                    } else {
+                        self.gl.Finish();
+                    }
                 }
             }
             std::mem::drop(sync_lock);
@@ -1104,24 +1159,30 @@ impl ImportMem for GlesRenderer {
             }
 
             let mut sync = RwLock::<TextureSync>::default();
-            if self.capabilities.contains(&Capability::Fencing) {
-                sync.get_mut().unwrap().update_write(&self.gl);
-            } else if self.egl.is_shared() {
-                unsafe {
-                    self.gl.Finish();
+            let has_sync = AtomicBool::new(false);
+            if self.egl.is_shared() {
+                if self.capabilities.contains(&Capability::Fencing) {
+                    sync.get_mut().unwrap().update_write(&self.gl, &has_sync);
+                } else {
+                    unsafe {
+                        self.gl.Finish();
+                    }
                 }
-            };
+            }
 
             // new texture, upload in full
             GlesTextureInternal {
                 texture: tex,
                 sync,
+                has_sync,
                 format: Some(internal),
                 has_alpha,
                 is_external: false,
                 y_inverted: flipped,
                 size,
                 egl_images: None,
+                min_filter: AtomicU8::new(0),
+                max_filter: AtomicU8::new(0),
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
             }
         }));
@@ -1153,10 +1214,17 @@ impl ImportMem for GlesRenderer {
             return Err(GlesError::UnexpectedSize);
         }
 
-        let mut sync_lock = texture.0.sync.write().unwrap();
+        let is_shared = self.egl.is_shared();
+        let mut sync_lock = if is_shared || texture.0.has_sync.load(Ordering::Acquire) {
+            Some(texture.0.sync.write().unwrap())
+        } else {
+            None
+        };
         unsafe {
             self.egl.make_current()?;
-            sync_lock.wait_for_all(&self.gl);
+            if let Some(sync_lock) = sync_lock.as_mut() {
+                sync_lock.wait_for_all(&self.gl, &texture.0.has_sync);
+            }
             self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
             self.gl
                 .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
@@ -1181,10 +1249,14 @@ impl ImportMem for GlesRenderer {
             self.gl.PixelStorei(ffi::UNPACK_SKIP_ROWS, 0);
             self.gl.BindTexture(ffi::TEXTURE_2D, 0);
 
-            if self.capabilities.contains(&Capability::Fencing) {
-                sync_lock.update_write(&self.gl);
-            } else if self.egl.is_shared() {
-                self.gl.Finish();
+            if is_shared {
+                if self.capabilities.contains(&Capability::Fencing) {
+                    if let Some(sync_lock) = sync_lock.as_mut() {
+                        sync_lock.update_write(&self.gl, &texture.0.has_sync);
+                    }
+                } else {
+                    self.gl.Finish();
+                }
             }
         }
 
@@ -1257,6 +1329,7 @@ impl ImportEgl for GlesRenderer {
         let texture = GlesTexture(Arc::new(GlesTextureInternal {
             texture: tex,
             sync: RwLock::default(),
+            has_sync: AtomicBool::new(false),
             format: match egl.format {
                 EGLFormat::RGB | EGLFormat::RGBA => Some(ffi::RGBA8),
                 EGLFormat::External => None,
@@ -1267,6 +1340,8 @@ impl ImportEgl for GlesRenderer {
             y_inverted: egl.y_inverted,
             size: egl.size,
             egl_images: Some(egl.into_images()),
+            min_filter: AtomicU8::new(0),
+            max_filter: AtomicU8::new(0),
             destruction_callback_sender: self.gles_cleanup().sender.clone(),
         }));
 
@@ -1311,12 +1386,15 @@ impl ImportDma for GlesRenderer {
             let texture = GlesTexture(Arc::new(GlesTextureInternal {
                 texture: tex,
                 sync: RwLock::default(),
+                has_sync: AtomicBool::new(false),
                 format: Some(format),
                 has_alpha,
                 is_external,
                 y_inverted: buffer.y_inverted(),
                 size: buffer.size(),
                 egl_images: Some(vec![image]),
+                min_filter: AtomicU8::new(0),
+                max_filter: AtomicU8::new(0),
                 destruction_callback_sender: self.gles_cleanup().sender.clone(),
             }));
             self.dmabuf_cache.insert(buffer.weak(), texture.clone());
@@ -1932,6 +2010,9 @@ impl Drop for GlesRenderer {
         unsafe {
             if self.egl.make_current().is_ok() {
                 self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
+                for (_, (_, fbo)) in self.texture_fbos.drain() {
+                    self.gl.DeleteFramebuffers(1, &fbo);
+                }
                 self.gl.DeleteProgram(self.solid_program.program);
                 self.gl.DeleteBuffers(self.vbos.len() as i32, self.vbos.as_ptr());
 
@@ -2196,7 +2277,12 @@ impl GlesFrame<'_, '_> {
     where
         F: FnOnce(&ffi::Gles2) -> R,
     {
-        Ok(func(&self.renderer.gl))
+        unsafe {
+            self.set_blend(true);
+        }
+        let res = func(&self.renderer.gl);
+        self.invalidate_gl_state();
+        Ok(res)
     }
 
     /// Run custom code in the GL context with GPU profiling.
@@ -2322,6 +2408,11 @@ impl Renderer for GlesRenderer {
             size: output_size,
             tex_program_override: None,
             finished: AtomicBool::new(false),
+            blend_enabled: Some(true),
+            blend_func_valid: true,
+            current_program: 0,
+            solid_matrix_set: false,
+            active_tex0: false,
 
             span,
 
@@ -2373,6 +2464,12 @@ impl Renderer for GlesRenderer {
     fn invalidate_caches(&mut self) -> Result<(), Self::Error> {
         self.dmabuf_cache.clear();
         self.buffers.clear();
+        if !self.texture_fbos.is_empty() {
+            let sender = self.gles_cleanup().sender.clone();
+            for (_, (_, fbo)) in self.texture_fbos.drain() {
+                let _ = sender.send(CleanupResource::FramebufferObject(fbo));
+            }
+        }
         self.cleanup()
     }
 }
@@ -2452,15 +2549,11 @@ impl Frame for GlesFrame<'_, '_> {
             .profiler
             .enter(gpu_span_location!("clear"), &self.renderer.gl);
         unsafe {
-            self.renderer.gl.Disable(ffi::BLEND);
+            self.set_blend(false);
         }
 
-        let res = self.draw_solid(Rectangle::from_size(self.size), at, color);
+        let res = self.draw_solid_inner(Rectangle::from_size(self.size), at, color);
 
-        unsafe {
-            self.renderer.gl.Enable(ffi::BLEND);
-            self.renderer.gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
-        }
         self.renderer.profiler.exit(&self.renderer.gl, scope);
 
         res
@@ -2484,20 +2577,12 @@ impl Frame for GlesFrame<'_, '_> {
             .renderer
             .profiler
             .enter(gpu_span_location!("draw_solid"), &self.renderer.gl);
-        if is_opaque {
-            unsafe {
-                self.renderer.gl.Disable(ffi::BLEND);
-            }
+        unsafe {
+            self.set_blend(!is_opaque);
         }
 
-        let res = self.draw_solid(dst, damage, color);
+        let res = self.draw_solid_inner(dst, damage, color);
 
-        if is_opaque {
-            unsafe {
-                self.renderer.gl.Enable(ffi::BLEND);
-                self.renderer.gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
-            }
-        }
         self.renderer.profiler.exit(&self.renderer.gl, scope);
 
         res
@@ -2548,6 +2633,39 @@ impl Frame for GlesFrame<'_, '_> {
 }
 
 impl GlesFrame<'_, '_> {
+    #[inline]
+    unsafe fn set_blend(&mut self, enable: bool) {
+        if enable && !self.blend_func_valid {
+            self.renderer.gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
+            self.blend_func_valid = true;
+        }
+        if self.blend_enabled != Some(enable) {
+            if enable {
+                self.renderer.gl.Enable(ffi::BLEND);
+            } else {
+                self.renderer.gl.Disable(ffi::BLEND);
+            }
+            self.blend_enabled = Some(enable);
+        }
+    }
+
+    #[inline]
+    unsafe fn use_program(&mut self, program: ffi::types::GLuint) {
+        if self.current_program != program {
+            self.renderer.gl.UseProgram(program);
+            self.current_program = program;
+        }
+    }
+
+    #[inline]
+    fn invalidate_gl_state(&mut self) {
+        self.blend_enabled = None;
+        self.blend_func_valid = false;
+        self.current_program = 0;
+        self.solid_matrix_set = false;
+        self.active_tex0 = false;
+    }
+
     #[profiling::function]
     fn finish_internal(&mut self) -> Result<SyncPoint, GlesError> {
         let _guard = self.span.enter();
@@ -2562,13 +2680,21 @@ impl GlesFrame<'_, '_> {
             .enter(gpu_span_location!("finish_internal"), &self.renderer.gl);
         unsafe {
             self.renderer.gl.Disable(ffi::SCISSOR_TEST);
-            self.renderer.gl.Disable(ffi::BLEND);
+            if self.blend_enabled != Some(false) {
+                self.renderer.gl.Disable(ffi::BLEND);
+                self.blend_enabled = Some(false);
+            }
         }
 
-        if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0
+        if let GlesTargetInternal::Texture {
+            texture,
+            sync_lock: Some(sync_lock),
+            ..
+        } = &mut self.target.0
+            && self.renderer.egl.is_shared()
             && self.renderer.capabilities.contains(&Capability::Fencing)
         {
-            sync_lock.update_write(&self.renderer.gl);
+            sync_lock.update_write(&self.renderer.gl, &texture.0.has_sync);
         }
 
         // delayed destruction until the next frame rendering.
@@ -2630,6 +2756,18 @@ impl GlesFrame<'_, '_> {
         damage: &[Rectangle<i32, Physical>],
         color: Color32F,
     ) -> Result<(), GlesError> {
+        unsafe {
+            self.set_blend(true);
+        }
+        self.draw_solid_inner(dest, damage, color)
+    }
+
+    fn draw_solid_inner(
+        &mut self,
+        dest: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        color: Color32F,
+    ) -> Result<(), GlesError> {
         if damage.is_empty() {
             return Ok(());
         }
@@ -2678,43 +2816,37 @@ impl GlesFrame<'_, '_> {
             }));
         }
 
-        let gl = &self.renderer.gl;
-        let _scope = self
-            .renderer
-            .profiler
-            .scope(gpu_span_location!("draw_solid"), &self.renderer.gl);
+        let solid_prog = self.renderer.solid_program.program;
+        let uniform_color = self.renderer.solid_program.uniform_color;
+        let uniform_matrix = self.renderer.solid_program.uniform_matrix;
+        let attrib_vert = self.renderer.solid_program.attrib_vert as u32;
+        let attrib_position = self.renderer.solid_program.attrib_position as u32;
+        let vbo0 = self.renderer.vbos[0];
+        let instancing = self.renderer.capabilities.contains(&Capability::Instancing);
+        let needs_matrix = !self.solid_matrix_set;
+        self.solid_matrix_set = true;
+
         unsafe {
-            gl.UseProgram(self.renderer.solid_program.program);
-            gl.Uniform4f(
-                self.renderer.solid_program.uniform_color,
-                color.r(),
-                color.g(),
-                color.b(),
-                color.a(),
-            );
-            gl.UniformMatrix3fv(
-                self.renderer.solid_program.uniform_matrix,
-                1,
-                ffi::FALSE,
-                mat.as_ref().as_ptr(),
-            );
+            self.use_program(solid_prog);
+            let gl = &self.renderer.gl;
+            let _scope = self
+                .renderer
+                .profiler
+                .scope(gpu_span_location!("draw_solid"), gl);
+            gl.Uniform4f(uniform_color, color.r(), color.g(), color.b(), color.a());
+            if needs_matrix {
+                gl.UniformMatrix3fv(uniform_matrix, 1, ffi::FALSE, mat.as_ref().as_ptr());
+            }
 
-            gl.EnableVertexAttribArray(self.renderer.solid_program.attrib_vert as u32);
-            gl.BindBuffer(ffi::ARRAY_BUFFER, self.renderer.vbos[0]);
-            gl.VertexAttribPointer(
-                self.renderer.solid_program.attrib_vert as u32,
-                2,
-                ffi::FLOAT,
-                ffi::FALSE,
-                0,
-                std::ptr::null(),
-            );
+            gl.EnableVertexAttribArray(attrib_vert);
+            gl.BindBuffer(ffi::ARRAY_BUFFER, vbo0);
+            gl.VertexAttribPointer(attrib_vert, 2, ffi::FLOAT, ffi::FALSE, 0, std::ptr::null());
 
-            gl.EnableVertexAttribArray(self.renderer.solid_program.attrib_position as u32);
+            gl.EnableVertexAttribArray(attrib_position);
             gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
 
             gl.VertexAttribPointer(
-                self.renderer.solid_program.attrib_position as u32,
+                attrib_position,
                 4,
                 ffi::FLOAT,
                 ffi::FALSE,
@@ -2723,10 +2855,10 @@ impl GlesFrame<'_, '_> {
             );
 
             let damage_len = damage.len() as i32;
-            if self.renderer.capabilities.contains(&Capability::Instancing) {
-                gl.VertexAttribDivisor(self.renderer.solid_program.attrib_vert as u32, 0);
+            if instancing {
+                gl.VertexAttribDivisor(attrib_vert, 0);
 
-                gl.VertexAttribDivisor(self.renderer.solid_program.attrib_position as u32, 1);
+                gl.VertexAttribDivisor(attrib_position, 1);
 
                 gl.DrawArraysInstanced(ffi::TRIANGLE_STRIP, 0, 4, damage_len);
             } else {
@@ -2736,7 +2868,7 @@ impl GlesFrame<'_, '_> {
 
                     // Set damage pointer to the next 10 rectangles.
                     gl.VertexAttribPointer(
-                        self.renderer.solid_program.attrib_position as u32,
+                        attrib_position,
                         4,
                         ffi::FLOAT,
                         ffi::FALSE,
@@ -2750,8 +2882,8 @@ impl GlesFrame<'_, '_> {
                 gl.DrawArrays(ffi::TRIANGLES, 0, count);
             }
 
-            gl.DisableVertexAttribArray(self.renderer.solid_program.attrib_vert as u32);
-            gl.DisableVertexAttribArray(self.renderer.solid_program.attrib_position as u32);
+            gl.DisableVertexAttribArray(attrib_vert);
+            gl.DisableVertexAttribArray(attrib_position);
         }
 
         Ok(())
@@ -2856,6 +2988,9 @@ impl GlesFrame<'_, '_> {
         tracing::trace!(non_opaque_damage = ?non_opaque_damage, opaque_damage = ?opaque_damage, "drawing texture");
 
         let non_opaque_render_res = if !non_opaque_damage.is_empty() {
+            unsafe {
+                self.set_blend(true);
+            }
             render_texture(self, &non_opaque_damage)
         } else {
             Ok(())
@@ -2863,17 +2998,10 @@ impl GlesFrame<'_, '_> {
 
         let opaque_render_res = if !opaque_damage.is_empty() {
             unsafe {
-                self.renderer.gl.Disable(ffi::BLEND);
+                self.set_blend(false);
             }
 
-            let res = render_texture(self, &opaque_damage);
-
-            unsafe {
-                self.renderer.gl.Enable(ffi::BLEND);
-                self.renderer.gl.BlendFunc(ffi::ONE, ffi::ONE_MINUS_SRC_ALPHA);
-            }
-
-            res
+            render_texture(self, &opaque_damage)
         } else {
             Ok(())
         };
@@ -2976,36 +3104,70 @@ impl GlesFrame<'_, '_> {
             &program_variant.debug
         };
 
+        let min_filter = self.renderer.min_filter;
+        let max_filter = self.renderer.max_filter;
+        let min_tag = match min_filter {
+            TextureFilter::Nearest => 1u8,
+            TextureFilter::Linear => 2u8,
+        };
+        let max_tag = match max_filter {
+            TextureFilter::Nearest => 1u8,
+            TextureFilter::Linear => 2u8,
+        };
+        let is_shared = self.renderer.egl.is_shared();
+        let has_fencing = self.renderer.capabilities.contains(&Capability::Fencing);
+        let prog_id = program.program;
+        let prog_changed = self.current_program != prog_id;
+        let need_active_tex0 = !self.active_tex0;
+        self.current_program = prog_id;
+        self.active_tex0 = true;
+
         // render
         let gl = &self.renderer.gl;
-        let sync_lock = tex.0.sync.read().unwrap();
+        let sync_lock = if is_shared || tex.0.has_sync.load(Ordering::Acquire) {
+            Some(tex.0.sync.read().unwrap())
+        } else {
+            None
+        };
         unsafe {
-            sync_lock.wait_for_upload(gl);
+            if let Some(sync_lock) = sync_lock.as_ref() {
+                sync_lock.wait_for_upload(gl);
+            }
             let scope = self
                 .renderer
                 .profiler
                 .scope(gpu_span_location!("render_texture"), gl);
-            gl.ActiveTexture(ffi::TEXTURE0);
+            if need_active_tex0 {
+                gl.ActiveTexture(ffi::TEXTURE0);
+            }
             gl.BindTexture(target, tex.0.texture);
-            gl.TexParameteri(
-                target,
-                ffi::TEXTURE_MIN_FILTER,
-                match self.renderer.min_filter {
-                    TextureFilter::Nearest => ffi::NEAREST as i32,
-                    TextureFilter::Linear => ffi::LINEAR as i32,
-                },
-            );
-            gl.TexParameteri(
-                target,
-                ffi::TEXTURE_MAG_FILTER,
-                match self.renderer.max_filter {
-                    TextureFilter::Nearest => ffi::NEAREST as i32,
-                    TextureFilter::Linear => ffi::LINEAR as i32,
-                },
-            );
-            gl.UseProgram(program.program);
+            if tex.0.min_filter.load(Ordering::Relaxed) != min_tag {
+                gl.TexParameteri(
+                    target,
+                    ffi::TEXTURE_MIN_FILTER,
+                    match min_filter {
+                        TextureFilter::Nearest => ffi::NEAREST as i32,
+                        TextureFilter::Linear => ffi::LINEAR as i32,
+                    },
+                );
+                tex.0.min_filter.store(min_tag, Ordering::Relaxed);
+            }
+            if tex.0.max_filter.load(Ordering::Relaxed) != max_tag {
+                gl.TexParameteri(
+                    target,
+                    ffi::TEXTURE_MAG_FILTER,
+                    match max_filter {
+                        TextureFilter::Nearest => ffi::NEAREST as i32,
+                        TextureFilter::Linear => ffi::LINEAR as i32,
+                    },
+                );
+                tex.0.max_filter.store(max_tag, Ordering::Relaxed);
+            }
+            if prog_changed {
+                gl.UseProgram(prog_id);
+                gl.Uniform1i(program.uniform_tex, 0);
+            }
 
-            gl.Uniform1i(program.uniform_tex, 0);
             gl.UniformMatrix3fv(program.uniform_matrix, 1, ffi::FALSE, matrix.as_ref().as_ptr());
             gl.UniformMatrix3fv(
                 program.uniform_tex_matrix,
@@ -3096,8 +3258,10 @@ impl GlesFrame<'_, '_> {
             gl.DisableVertexAttribArray(program.attrib_vert_position as u32);
             drop(scope);
 
-            if self.renderer.capabilities.contains(&Capability::Fencing) {
-                sync_lock.update_read(gl);
+            if is_shared && has_fencing {
+                if let Some(sync_lock) = sync_lock.as_ref() {
+                    sync_lock.update_read(gl, &tex.0.has_sync);
+                }
             } else if self.renderer.egl.is_shared() {
                 gl.Finish();
             };
@@ -3183,13 +3347,19 @@ impl GlesFrame<'_, '_> {
         };
 
         // render
-        let gl = &self.renderer.gl;
+        let prog_id = program.program;
+        let prog_changed = self.current_program != prog_id;
+        self.current_program = prog_id;
         unsafe {
+            self.set_blend(true);
+            let gl = &self.renderer.gl;
             let _scope = self
                 .renderer
                 .profiler
                 .scope(gpu_span_location!("render_pixel_shader_to"), gl);
-            gl.UseProgram(program.program);
+            if prog_changed {
+                gl.UseProgram(prog_id);
+            }
 
             gl.UniformMatrix3fv(program.uniform_matrix, 1, ffi::FALSE, matrix.as_ref().as_ptr());
             gl.UniformMatrix3fv(
@@ -3371,6 +3541,7 @@ where
     type Guard = GlesFrameGuard<'a, 'frame, 'buffer>;
 
     fn renderer(&'a mut self) -> Self::Guard {
+        self.invalidate_gl_state();
         GlesFrameGuard {
             renderer: &mut self.renderer,
             target: &mut self.target,
