@@ -444,7 +444,7 @@ impl Frame for PixmanFrame<'_, '_> {
         src: Rectangle<f64, BufferCoords>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
-        _opaque_regions: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
         src_transform: Transform,
         alpha: f32,
     ) -> Result<(), Self::Error> {
@@ -604,28 +604,34 @@ impl Frame for PixmanFrame<'_, '_> {
                     dst.size.h as u32,
                 ));
 
-        let damage_boxes = damage
-            .iter()
-            .copied()
-            .map(|mut rect| {
-                rect.loc += dst_loc;
+        let output_box = |mut rect: Rectangle<i32, Physical>| {
+            rect.loc += dst_loc;
 
-                let rect = self.transform.transform_rect_in(rect, &self.size);
+            let rect = self.transform.transform_rect_in(rect, &self.size);
 
-                let p1 = rect.loc;
-                let p2 = p1 + rect.size.to_point();
-                pixman::Box32 {
-                    x1: p1.x,
-                    y1: p1.y,
-                    x2: p2.x,
-                    y2: p2.y,
-                }
-            })
-            .collect::<Vec<_>>();
+            let p1 = rect.loc;
+            let p2 = p1 + rect.size.to_point();
+            pixman::Box32 {
+                x1: p1.x,
+                y1: p1.y,
+                x2: p2.x,
+                y2: p2.y,
+            }
+        };
+        let damage_boxes = damage.iter().copied().map(output_box).collect::<Vec<_>>();
         let damage_region = pixman::Region32::init_rects(&damage_boxes);
         clip_region = clip_region.intersect(&damage_region);
 
-        target_image.set_clip_region32(Some(&clip_region))?;
+        // Where the texture is opaque, drawn pixel for pixel and with full alpha, copying it (SRC) gives the same
+        // picture as blending it over what is below (OVER), for a fraction of the work. Scaled or rotated, the filter
+        // may mix in pixels from outside the opaque region at its edges, so those are blended as before.
+        let opaque_clip = if transform.is_none() && alpha == 1f32 && !opaque_regions.is_empty() {
+            let opaque_boxes = opaque_regions.iter().copied().map(output_box).collect::<Vec<_>>();
+            let opaque = clip_region.intersect(&pixman::Region32::init_rects(&opaque_boxes));
+            opaque.is_non_empty().then_some(opaque)
+        } else {
+            None
+        };
 
         src_image_accessor.with_image(|src_image| {
             if let Some(transform) = transform {
@@ -659,15 +665,26 @@ impl Frame for PixmanFrame<'_, '_> {
                 None
             };
 
-            target_image.composite32(
-                op,
-                src_image,
-                mask.as_deref(),
-                (src_x, src_y),
-                (0, 0),
-                (dest_x, dest_y),
-                (width, height),
-            );
+            // The parts to blend, and the opaque ones to copy.
+            let parts = match opaque_clip.as_ref().filter(|_| matches!(op, Operation::Over)) {
+                Some(opaque) => [
+                    (clip_region.subtract(opaque), Operation::Over),
+                    (opaque.clone(), Operation::Src),
+                ],
+                None => [(clip_region.clone(), op), (pixman::Region32::default(), op)],
+            };
+            for (region, op) in parts.iter().filter(|(region, _)| region.is_non_empty()) {
+                target_image.set_clip_region32(Some(region))?;
+                target_image.composite32(
+                    *op,
+                    src_image,
+                    mask.as_deref(),
+                    (src_x, src_y),
+                    (0, 0),
+                    (dest_x, dest_y),
+                    (width, height),
+                );
+            }
 
             src_image.clear_transform()?;
 
@@ -675,6 +692,7 @@ impl Frame for PixmanFrame<'_, '_> {
         })??;
 
         if self.renderer.debug_flags.contains(DebugFlags::TINT) {
+            target_image.set_clip_region32(Some(&clip_region))?;
             target_image.composite32(
                 Operation::Over,
                 &self.renderer.tint,
@@ -1542,6 +1560,44 @@ mod tests {
             #[cfg(feature = "wayland_frontend")]
             pixels: None,
         }))
+    }
+
+    /// What `opaque` makes of a fully transparent texture drawn over opaque red: blended (OVER) it changes nothing,
+    /// copied (SRC) it is what is there. Pixels of the left and the right half of the first row.
+    fn draw_transparent(opaque: &[Rectangle<i32, Physical>], scaled: bool) -> (u32, u32) {
+        let mut renderer = PixmanRenderer::new().unwrap();
+        let pixels = vec![0u8; (STRIDE * SIZE as u32) as usize];
+        let texture = renderer
+            .import_memory(&pixels, DrmFourcc::Argb8888, (SIZE, SIZE).into(), false)
+            .unwrap();
+        let mut target: Image<'static, 'static> = renderer
+            .create_buffer(DrmFourcc::Argb8888, (SIZE, SIZE).into())
+            .unwrap();
+        let full = Rectangle::<i32, Physical>::from_size((SIZE, SIZE).into());
+        let side = if scaled { SIZE as f64 / 2.0 } else { SIZE as f64 };
+        let src = Rectangle::<f64, BufferCoords>::from_size((side, side).into());
+        {
+            let mut framebuffer = renderer.bind(&mut target).unwrap();
+            let mut frame = renderer
+                .render(&mut framebuffer, (SIZE, SIZE).into(), Transform::Normal)
+                .unwrap();
+            frame.clear([1.0, 0.0, 0.0, 1.0].into(), &[full]).unwrap();
+            frame
+                .render_texture_from_to(&texture, src, full, &[full], opaque, Transform::Normal, 1.0)
+                .unwrap();
+            let _ = frame.finish().unwrap();
+        }
+        let row = unsafe { std::slice::from_raw_parts(target.data(), SIZE as usize) };
+        (row[0], row[SIZE as usize - 1])
+    }
+
+    #[test]
+    fn opaque_regions_are_copied_the_rest_blended() {
+        const RED: u32 = 0xffff0000;
+        assert_eq!(draw_transparent(&[], false), (RED, RED), "no opaque region: all blended");
+        let left = Rectangle::from_size((SIZE / 2, SIZE).into());
+        assert_eq!(draw_transparent(&[left], false), (0, RED), "copied where it is opaque");
+        assert_eq!(draw_transparent(&[left], true), (RED, RED), "scaled: all blended");
     }
 
     #[test]
