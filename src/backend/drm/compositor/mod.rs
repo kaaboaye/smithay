@@ -1246,7 +1246,9 @@ where
                 .contains("nvidia");
 
         let cursor_size = Size::from((cursor_size.w as i32, cursor_size.h as i32));
-        let damage_tracker = OutputDamageTracker::from_mode_source(output_mode_source.clone());
+        let mut damage_tracker = OutputDamageTracker::from_mode_source(output_mode_source.clone());
+        // A frame with nothing new is not queued at all: the monitor keeps showing the newest one.
+        damage_tracker.set_skip_unchanged(true);
         let supports_fencing = !surface.is_legacy()
             && surface
                 .get_driver_capability(DriverCapability::SyncObj)
@@ -1430,7 +1432,9 @@ where
                 .contains("nvidia");
 
         let cursor_size = Size::from((cursor_size.w as i32, cursor_size.h as i32));
-        let damage_tracker = OutputDamageTracker::from_mode_source(output_mode_source.clone());
+        let mut damage_tracker = OutputDamageTracker::from_mode_source(output_mode_source.clone());
+        // A frame with nothing new is not queued at all: the monitor keeps showing the newest one.
+        damage_tracker.set_skip_unchanged(true);
         let supports_fencing = !surface.is_legacy()
             && surface
                 .get_driver_capability(DriverCapability::SyncObj)
@@ -3077,6 +3081,7 @@ where
         }
 
         self.damage_tracker = OutputDamageTracker::from_mode_source(output_mode_source.clone());
+        self.damage_tracker.set_skip_unchanged(true);
         self.output_mode_source = output_mode_source;
     }
 

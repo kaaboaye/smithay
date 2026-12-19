@@ -201,6 +201,7 @@ pub struct OutputDamageTracker {
     element_damage_index: Vec<usize>,
     element_opaque_regions: Vec<Rectangle<i32, Physical>>,
     element_visible_area_workhouse: Vec<Rectangle<i32, Physical>>,
+    skip_unchanged: bool,
     span: tracing::Span,
 }
 
@@ -267,6 +268,7 @@ impl OutputDamageTracker {
             element_damage_index: Default::default(),
             element_opaque_regions: Default::default(),
             element_visible_area_workhouse: Default::default(),
+            skip_unchanged: false,
             span: info_span!("renderer_damage"),
         }
     }
@@ -288,6 +290,7 @@ impl OutputDamageTracker {
             element_opaque_regions: Default::default(),
             element_visible_area_workhouse: Default::default(),
             last_state: Default::default(),
+            skip_unchanged: false,
             span: info_span!("renderer_damage", output = output.name()),
         }
     }
@@ -310,7 +313,21 @@ impl OutputDamageTracker {
             element_damage_index: Default::default(),
             element_visible_area_workhouse: Default::default(),
             last_state: Default::default(),
+            skip_unchanged: false,
         }
+    }
+
+    /// Whether a render with nothing new since the last one leaves an older framebuffer alone (an `age`
+    /// above 1), instead of bringing it up to date with the damage of the frames since.
+    ///
+    /// That is right where the framebuffer is shown only when something changed, as the swapchain of a
+    /// monitor, which keeps showing the newest frame: brought up to date, it would show the same picture
+    /// again, at the cost of drawing the damage of the frames before once more. It is wrong where a
+    /// framebuffer is wanted whole whatever changed, as a copy of an output into a client's buffer.
+    ///
+    /// Off by default. A framebuffer of unknown contents (`age` 0) is always drawn whole.
+    pub fn set_skip_unchanged(&mut self, skip: bool) {
+        self.skip_unchanged = skip;
     }
 
     /// Get the [`OutputModeSource`] of the [`OutputDamageTracker`]
@@ -734,6 +751,13 @@ impl OutputDamageTracker {
             }
         }
 
+        // Nothing new: an older framebuffer stays as it is if it is only shown when something changed.
+        if self.skip_unchanged && age > 1 && !self.damage.iter().any(|rect| rect.overlaps(output_geo)) {
+            trace!("nothing new damaged, leaving the older framebuffer alone");
+            self.damage.clear();
+            return element_render_states;
+        }
+
         // That is all completely new damage, which we need to store for subsequent renders
         let mut new_damage = self.damage.clone();
         new_damage.shrink_to_fit();
@@ -969,6 +993,62 @@ impl OutputDamageTracker {
                 self.last_state = Default::default();
                 Err(Error::Rendering(err))
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::renderer::{
+        element::{
+            Kind,
+            solid::{SolidColorBuffer, SolidColorRenderElement},
+        },
+        test::{DummyFramebuffer, DummyRenderer},
+    };
+    use crate::utils::Point;
+
+    fn render(tracker: &mut OutputDamageTracker, age: usize, element: &SolidColorRenderElement) -> bool {
+        let mut renderer = DummyRenderer;
+        let mut framebuffer = DummyFramebuffer;
+        let result = tracker
+            .render_output(
+                &mut renderer,
+                &mut framebuffer,
+                age,
+                std::slice::from_ref(element),
+                [0.0; 4],
+            )
+            .expect("dummy rendering does not fail");
+        result.damage.is_some()
+    }
+
+    #[test]
+    fn an_older_framebuffer_is_left_alone_when_nothing_changed() {
+        let element = |buffer: &SolidColorBuffer| {
+            SolidColorRenderElement::from_buffer(buffer, Point::from((10, 10)), 1.0, 1.0, Kind::Unspecified)
+        };
+        for skip in [false, true] {
+            let mut buffer = SolidColorBuffer::new((100, 100), [1.0, 0.0, 0.0, 1.0]);
+            let mut tracker = OutputDamageTracker::new((640, 480), 1.0, Transform::Normal);
+            tracker.set_skip_unchanged(skip);
+            assert!(render(&mut tracker, 0, &element(&buffer)), "the first frame");
+            buffer.update((100, 100), [0.0, 1.0, 0.0, 1.0]);
+            assert!(render(&mut tracker, 2, &element(&buffer)), "a change");
+            assert!(
+                !render(&mut tracker, 1, &element(&buffer)),
+                "the newest framebuffer, nothing new"
+            );
+            assert_eq!(
+                render(&mut tracker, 2, &element(&buffer)),
+                !skip,
+                "an older one, nothing new"
+            );
+            assert!(
+                render(&mut tracker, 0, &element(&buffer)),
+                "unknown contents are always drawn"
+            );
         }
     }
 }
