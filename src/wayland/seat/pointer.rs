@@ -251,14 +251,13 @@ impl WlPointerHandle {
     }
 
     fn for_each_focused_pointer(&self, surface: &WlSurface, mut f: impl FnMut(WlPointer)) {
+        let surface = surface.id();
         let inner = self.known_pointers.lock().unwrap();
-        for ptr in &*inner {
-            let Ok(ptr) = ptr.upgrade() else {
-                continue;
-            };
-
-            if ptr.id().same_client_as(&surface.id()) {
-                f(ptr.clone())
+        // The client of an id is known without the display's state, which upgrading locks (twice): only the focused
+        // client's pointers are upgraded, not those of every client at every motion event.
+        for ptr in inner.iter().filter(|ptr| ptr.id().same_client_as(&surface)) {
+            if let Ok(ptr) = ptr.upgrade() {
+                f(ptr)
             }
         }
     }
