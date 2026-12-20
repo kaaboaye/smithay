@@ -578,13 +578,10 @@ impl XWmDnd {
     }
 
     pub fn handle_drop(&mut self, drop_msg: ClientMessageData) -> Result<(), ReplyOrIdError> {
-        if let Some(drag) = self.active_drag.take() {
-            let mut state = drag.state.lock().unwrap();
-            self.xdnd_active.store(false, Ordering::Release);
-
-            let data = drop_msg.as_data32();
-            trace!("Got XDND drop msg: {:?}", data);
-
+        let data = drop_msg.as_data32();
+        trace!("Got XDND drop msg: {:?}", data);
+        if let Some(drag) = self.active_drag.as_ref() {
+            let state = drag.state.lock().unwrap();
             if state.source.is_none_or(|w| w != data[0]) {
                 debug!(
                     "Received XdndDrop from unknown source (got: {}, expected: {:?}), ignoring..",
@@ -592,6 +589,10 @@ impl XWmDnd {
                 );
                 return Ok(());
             }
+        }
+        if let Some(drag) = self.active_drag.take() {
+            let mut state = drag.state.lock().unwrap();
+            self.xdnd_active.store(false, Ordering::Release);
             let source = data[0];
 
             let conn = &self.selection.conn;
