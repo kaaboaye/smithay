@@ -1229,6 +1229,7 @@ impl X11Surface {
             .normal_hints
             .as_ref()
             .and_then(|hints| hints.min_size)
+            .filter(|&(width, height)| width >= 0 && height >= 0)
             .map(Size::<i32, Client>::from)
             .map(|s| s.to_f64().to_logical(client_scale).to_i32_round())
     }
@@ -1245,6 +1246,7 @@ impl X11Surface {
             .normal_hints
             .as_ref()
             .and_then(|hints| hints.max_size)
+            .filter(|&(width, height)| width >= 0 && height >= 0)
             .map(Size::<i32, Client>::from)
             .map(|s| s.to_f64().to_logical(client_scale).to_i32_round())
     }
@@ -1261,6 +1263,7 @@ impl X11Surface {
             .normal_hints
             .as_ref()
             .and_then(|hints| hints.base_size)
+            .filter(|&(width, height)| width >= 0 && height >= 0)
             .map(Size::<i32, Client>::from)
             .map(|s| s.to_f64().to_logical(client_scale).to_i32_round());
         std::mem::drop(state);
