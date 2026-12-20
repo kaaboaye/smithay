@@ -112,6 +112,7 @@ pub struct OutgoingTransfer {
 
     pub property_set: bool,
     pub flush_property_on_delete: bool,
+    pub read_paused: bool,
     /// The final 0-byte data chunk has been sent, denoting the completion of this transfer
     pub sent_finished: bool,
 }
@@ -126,6 +127,7 @@ impl fmt::Debug for OutgoingTransfer {
             .field("request", &self.request)
             .field("property_set", &self.property_set)
             .field("flush_property_on_delete", &self.flush_property_on_delete)
+            .field("read_paused", &self.read_paused)
             .finish()
     }
 }
@@ -261,6 +263,7 @@ pub enum OutgoingAction {
     Done,
     DoneReading,
     WaitForReadable,
+    WaitForProperty,
 }
 
 pub fn read_selection_callback(
@@ -334,6 +337,9 @@ pub fn read_selection_callback(
             send_selection_notify_resp(conn, &transfer.request, true)?;
             Ok(OutgoingAction::Done)
         }
+    } else if transfer.incr && transfer.property_set && transfer.source_data.len() >= INCR_CHUNK_SIZE {
+        transfer.read_paused = true;
+        Ok(OutgoingAction::WaitForProperty)
     } else {
         Ok(OutgoingAction::WaitForReadable)
     } // nothing to be done, buffered the bytes
@@ -345,32 +351,22 @@ pub enum IncomingAction {
     WaitForWritable,
 }
 
-pub fn write_selection_callback(
-    fd: BorrowedFd<'_>,
-    conn: &RustConnection,
-    atoms: &Atoms,
-    transfer: &mut IncomingTransfer,
-) -> Result<IncomingAction, ReplyOrIdError> {
+pub fn write_selection_callback(fd: BorrowedFd<'_>, transfer: &mut IncomingTransfer) -> IncomingAction {
     match transfer.write_selection(fd) {
         Ok(true) => {
             if transfer.incr {
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                Ok(IncomingAction::WaitForProperty)
+                // GetProperty(delete=true) already acknowledged this chunk. Deleting here can
+                // erase the next chunk if its owner responds before this request reaches X11.
+                IncomingAction::WaitForProperty
             } else {
                 debug!(?transfer, "Non-Incr Transfer complete!");
-                Ok(IncomingAction::Done)
+                IncomingAction::Done
             }
         }
-        Ok(false) => Ok(IncomingAction::WaitForWritable),
+        Ok(false) => IncomingAction::WaitForWritable,
         Err(err) => {
             warn!(?err, "Transfer errored");
-            if transfer.incr {
-                // even if it failed, we still need to drain the incr transfer
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                Ok(IncomingAction::WaitForProperty)
-            } else {
-                Ok(IncomingAction::Done)
-            }
+            IncomingAction::Done
         }
     }
 }

@@ -1994,6 +1994,14 @@ where
                 _ => return Ok(()),
             };
 
+            if selection.owner != n.owner {
+                // Every pending conversion belongs to the previous owner. If it disappears
+                // during INCR, close the Wayland pipe instead of waiting forever for a chunk.
+                for (_, transfer) in selection.incoming.drain() {
+                    transfer.destroy(loop_handle);
+                }
+                selection.pending_transfers.lock().unwrap().clear();
+            }
             selection.owner = n.owner;
             if selection.owner == *selection.window {
                 selection.timestamp = n.timestamp;
@@ -2088,8 +2096,6 @@ where
                                         return Ok(PostAction::Remove);
                                     }
                                     let xwm = data.xwm_state(xwm_id);
-                                    let conn = &xwm.conn;
-                                    let atoms = &xwm.atoms;
                                     let selection = match atom {
                                         x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
                                         x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
@@ -2097,14 +2103,14 @@ where
                                         _ => unreachable!(),
                                     };
                                     if let Some(transfer) = selection.incoming.get_mut(&incoming_window) {
-                                        match write_selection_callback(fd.as_fd(), conn, atoms, transfer) {
-                                            Ok(IncomingAction::WaitForWritable) => {
+                                        match write_selection_callback(fd.as_fd(), transfer) {
+                                            IncomingAction::WaitForWritable => {
                                                 return Ok(PostAction::Continue);
                                             }
-                                            Ok(IncomingAction::WaitForProperty) if !transfer.incr_done => {
+                                            IncomingAction::WaitForProperty if !transfer.incr_done => {
                                                 return Ok(PostAction::Disable);
                                             }
-                                            Ok(_) | Err(_) => {
+                                            _ => {
                                                 selection
                                                     .incoming
                                                     .remove(&incoming_window)
@@ -2276,7 +2282,8 @@ where
                         if !selected.contains(EventMask::PROPERTY_CHANGE) {
                             conn.change_window_attributes(
                                 n.requestor,
-                                &ChangeWindowAttributesAux::new().event_mask(selected | EventMask::PROPERTY_CHANGE),
+                                &ChangeWindowAttributesAux::new()
+                                    .event_mask(selected | EventMask::PROPERTY_CHANGE),
                             )?;
                         }
 
@@ -2324,6 +2331,9 @@ where
                                         Ok(OutgoingAction::WaitForReadable) => {
                                             return Ok(PostAction::Continue);
                                         } // transfer ongoing
+                                        Ok(OutgoingAction::WaitForProperty) => {
+                                            return Ok(PostAction::Disable);
+                                        }
                                         Ok(OutgoingAction::Done) => {
                                             let _ = transfer.token.take();
                                             selection.outgoing.remove(&requestor);
@@ -2366,6 +2376,7 @@ where
                             request: n,
                             property_set: false,
                             flush_property_on_delete: false,
+                            read_paused: false,
                             sent_finished: false,
                         };
                         selection.outgoing.insert(n.requestor, transfer);
@@ -2467,6 +2478,13 @@ where
                         let len = transfer.flush_data()?;
                         let requestor = transfer.request.requestor;
                         trace!(requestor, len, "Send data chunk");
+
+                        if transfer.read_paused && transfer.source_data.len() < INCR_CHUNK_SIZE {
+                            transfer.read_paused = false;
+                            if let Some(token) = transfer.token.as_ref() {
+                                let _ = loop_handle.enable(token);
+                            }
+                        }
 
                         if transfer.token.is_none() {
                             if len > 0 || !transfer.sent_finished {
