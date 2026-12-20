@@ -1895,6 +1895,11 @@ where
                     event_sent_by_client, "ignoring UnmapNotify"
                 );
             } else if let Some(surface) = surface {
+                // A short-lived window can disappear before its first commit
+                // arrives, or without ever committing a buffer.
+                if let Some(serial) = surface.wl_surface_serial() {
+                    xwm.unpaired_surfaces.remove(&serial);
+                }
                 xwm.client_list.retain(|w| *w != surface.window_id());
                 xwm.client_list_stacking.retain(|w| *w != surface.window_id());
                 {
@@ -1969,6 +1974,9 @@ where
 
             if let Some(pos) = xwm.windows.iter().position(|x| x.window_id() == n.window) {
                 let surface = xwm.windows.remove(pos);
+                if let Some(serial) = surface.wl_surface_serial() {
+                    xwm.unpaired_surfaces.remove(&serial);
+                }
                 surface.handle_destroyed();
                 drop(_guard);
                 state.destroyed_window(xwm_id, surface);
@@ -2556,7 +2564,9 @@ where
 
                         let surface_state = xsurface.state.clone();
                         let mut guard = surface_state.lock().unwrap();
-                        guard.wl_surface_serial = Some(serial);
+                        if let Some(previous) = guard.wl_surface_serial.replace(serial) {
+                            state.xwm_state(xwm_id).unpaired_surfaces.remove(&previous);
+                        }
 
                         if let Some(wl_surface) =
                             xwayland_shell::XWaylandShellHandler::xwayland_shell_state(state)
