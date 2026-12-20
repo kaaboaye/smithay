@@ -186,6 +186,15 @@ where
     ) {
         match request {
             zwlr_layer_surface_v1::Request::SetSize { width, height } => {
+                // LayerSurfaceData stores an i32 Size. Reject values that would wrap negative
+                // before constructing it; Size::from panics for negative dimensions.
+                if width > i32::MAX as u32 || height > i32::MAX as u32 {
+                    layer_surface.post_error(
+                        zwlr_layer_surface_v1::Error::InvalidSize,
+                        "layer surface size exceeds i32::MAX",
+                    );
+                    return;
+                }
                 let _ = with_surface_pending_state(layer_surface, |data| {
                     data.size = (width as i32, height as i32).into();
                 });
