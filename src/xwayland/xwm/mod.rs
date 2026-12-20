@@ -1942,6 +1942,11 @@ where
                             &[0 /*WithdrawnState*/, 0 /*WINDOW_NONE*/],
                         )?;
 
+                        // Withdrawal ends the WM's ownership of _NET_WM_STATE.
+                        // A later MapRequest must not inherit e.g. fullscreen.
+                        state.net_state.clear();
+                        conn.delete_property(n.window, xwm.atoms._NET_WM_STATE)?;
+
                         // set_space_assignment locks the surface's state itself.
                         drop(state);
 
