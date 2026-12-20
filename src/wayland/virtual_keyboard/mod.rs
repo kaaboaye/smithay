@@ -63,6 +63,7 @@
 //! VirtualKeyboardManagerState::new::<State, _>(&display_handle, |_client| true);
 //! ```
 
+use std::os::unix::fs::FileExt;
 use std::os::unix::io::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -385,24 +386,59 @@ where
 
 /// Compile a client-supplied `xkb_v1` keymap, returning it if valid.
 fn compile_keymap(fd: OwnedFd, size: usize) -> Option<xkb::Keymap> {
-    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-    // SAFETY: we can map the keymap into the memory.
-    let keymap = match unsafe {
-        xkb::Keymap::new_from_fd(
-            &context,
-            fd,
+    // xkbcommon's new_from_fd mmaps the client-owned file. A client can declare
+    // more bytes than the file contains, or truncate it concurrently, causing
+    // SIGBUS in the compositor. Copy a bounded regular file via pread instead.
+    const MAX_KEYMAP_SIZE: usize = 4 * 1024 * 1024;
+    if size == 0 || size > MAX_KEYMAP_SIZE {
+        warn!(size, "Invalid virtual keyboard keymap size");
+        return None;
+    }
+    let file = std::fs::File::from(fd);
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() >= size as u64)
+    {
+        warn!(
             size,
-            xkb::KEYMAP_FORMAT_TEXT_V1,
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-    } {
-        Ok(Some(keymap)) => keymap,
-        Ok(None) => {
-            warn!("Failed to compile virtual keyboard keymap");
-            return None;
+            "Virtual keyboard keymap fd is not a sufficiently large regular file"
+        );
+        return None;
+    }
+    let mut bytes = vec![0; size];
+    let mut offset = 0;
+    while offset < size {
+        match file.read_at(&mut bytes[offset..], offset as u64) {
+            Ok(0) | Err(_) => {
+                warn!("Failed to read virtual keyboard keymap");
+                return None;
+            }
+            Ok(n) => offset += n,
         }
-        Err(err) => {
-            warn!("Failed to map virtual keyboard keymap: {err:?}");
+    }
+    // XKB keymaps normally include a trailing NUL. The string constructor
+    // rejects interior NULs, so validate before calling it.
+    if bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    if bytes.contains(&0) {
+        warn!("Virtual keyboard keymap contains an interior NUL");
+        return None;
+    }
+    let Ok(keymap_text) = String::from_utf8(bytes) else {
+        warn!("Virtual keyboard keymap is not UTF-8");
+        return None;
+    };
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let keymap = match xkb::Keymap::new_from_string(
+        &context,
+        keymap_text,
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    ) {
+        Some(keymap) => keymap,
+        None => {
+            warn!("Failed to compile virtual keyboard keymap");
             return None;
         }
     };
