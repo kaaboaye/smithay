@@ -158,6 +158,10 @@ pub(crate) struct SharedSurfaceState {
     // Highest counter value seen or sent.
     next_counter_value: Int64,
     pending_sync_wait_value: Option<Int64>,
+    // The value of a sync request the client did not answer before its timeout. Until it answers that one or a later
+    // one, sync requests no longer hold back its commits: a client that never answers would otherwise stay at its old
+    // size for the whole timeout at each configure.
+    missed_sync_wait_value: Option<Int64>,
 
     // Configure to set after we receive an ACK for the in-flight sync request.
     pending_configure: Option<Rectangle<i32, Logical>>,
@@ -370,6 +374,7 @@ impl X11Surface {
                 counter_value: Default::default(),
                 next_counter_value: Default::default(),
                 pending_sync_wait_value: None,
+                missed_sync_wait_value: None,
                 pending_configure: None,
                 buffered_configure: None,
                 commits_held: false,
@@ -594,6 +599,11 @@ impl X11Surface {
     /// same size as the current configure and there is no sync in progress, a regular configure
     /// sequence is initiated (as if [`X11Surface::configure`] was called).
     ///
+    /// If the client did not answer a sync request before its timeout, it is not waited for any
+    /// more (see [`X11Surface::sync_request_missed`]): the sync request is still sent, so that the
+    /// client can show it answers again, but the configure is sent at once and commits are not
+    /// held back for it, until the client answers the missed request or a later one.
+    ///
     /// This configure method is most useful during interactive window resizes, as it avoids
     /// sending configure notify events to the client faster than it can repaint, and also avoids
     /// artifacts (like black bars or old window content) along the resize edge.  However, in
@@ -617,6 +627,15 @@ impl X11Surface {
                 // geometry, won't paint, and so won't update the sync counter, which will block
                 // further configure events until the timeout.  But we still need to send the
                 // configure, especially if the location has changed.
+                drop(state);
+                self.configure(rect)
+            } else if state.missed_sync_wait_value.is_some() && state.pending_sync_wait_value.is_none() {
+                if let Err(err) = self.send_sync_request_unawaited(&mut state) {
+                    tracing::debug!(
+                        "Failed to ask window 0x{:08x} for a sync request again: {err}",
+                        self.window
+                    );
+                }
                 drop(state);
                 self.configure(rect)
             } else {
@@ -685,22 +704,11 @@ impl X11Surface {
         {
             if state.pending_sync_wait_value.is_none() {
                 let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-                let is_extended = matches!(counter, SyncRequestCounter::Extended(_));
-
-                let next = add_xsync_value(state.next_counter_value, SYNC_REQUEST_INCREMENT);
-                state.next_counter_value = next;
+                let counter = *counter;
 
                 self.set_allow_commits(state, false);
 
-                let msg_data = [
-                    self.atoms._NET_WM_SYNC_REQUEST,
-                    x11rb::CURRENT_TIME,
-                    next.lo,
-                    next.hi as u32,
-                    if is_extended { 1 } else { 0 },
-                ];
-                let event = ClientMessageEvent::new(32, self.window, self.atoms.WM_PROTOCOLS, msg_data);
-                conn.send_event(false, self.window, EventMask::NO_EVENT, event)?;
+                let next = self.send_sync_request_message(&conn, state, counter)?;
 
                 self.init_sync_timeout(state, timeout)?;
 
@@ -717,18 +725,54 @@ impl X11Surface {
         }
     }
 
+    /// Sends a sync request to a client that missed the last one, without waiting for its answer: no timeout, and
+    /// commits are not held back. An answer means the client answers again (see [`Self::handle_sync_alarm`]).
+    fn send_sync_request_unawaited(&self, state: &mut SharedSurfaceState) -> Result<(), SyncRequestError> {
+        let counter = state.sync_counter.ok_or(SyncRequestError::NotSupported)?;
+        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+        self.send_sync_request_message(&conn, state, counter)?;
+        conn.flush()?;
+        Ok(())
+    }
+
+    /// Sends the `_NET_WM_SYNC_REQUEST` client message with the next counter value, and returns that value.
+    fn send_sync_request_message(
+        &self,
+        conn: &RustConnection,
+        state: &mut SharedSurfaceState,
+        counter: SyncRequestCounter,
+    ) -> Result<Int64, ConnectionError> {
+        let is_extended = matches!(counter, SyncRequestCounter::Extended(_));
+
+        let next = add_xsync_value(state.next_counter_value, SYNC_REQUEST_INCREMENT);
+        state.next_counter_value = next;
+
+        let msg_data = [
+            self.atoms._NET_WM_SYNC_REQUEST,
+            x11rb::CURRENT_TIME,
+            next.lo,
+            next.hi as u32,
+            if is_extended { 1 } else { 0 },
+        ];
+        let event = ClientMessageEvent::new(32, self.window, self.atoms.WM_PROTOCOLS, msg_data);
+        conn.send_event(false, self.window, EventMask::NO_EVENT, event)?;
+        Ok(next)
+    }
+
+    /// Whether the counter at `value` answers a sync request for `requested`.
+    fn answers_sync_request(state: &SharedSurfaceState, value: i64, requested: i64) -> bool {
+        let is_extended = matches!(state.sync_counter, Some(SyncRequestCounter::Extended(_)));
+        value >= requested && (!is_extended || value % 2 == 0)
+    }
+
     /// Clears pending sync after an ACK has been received.
     ///
     /// Returns `true` if `value` is valid as an ACK for the pending sync request (or if there is
     /// no pending sync, or if the protocol is not supported), `false` otherwise.
     fn take_pending_sync_ack(&self, state: &mut SharedSurfaceState, value: i64) -> bool {
-        if let Some(counter) = &state.sync_counter {
-            let is_extended = matches!(counter, SyncRequestCounter::Extended(_));
-
+        if state.sync_counter.is_some() {
             if let Some(pending) = state.pending_sync_wait_value.take() {
-                let pending_v = xsync_value(pending);
-
-                let valid = value >= pending_v && (!is_extended || value % 2 == 0);
+                let valid = Self::answers_sync_request(state, value, xsync_value(pending));
                 if !valid {
                     state.pending_sync_wait_value = Some(pending);
                 }
@@ -800,10 +844,12 @@ impl X11Surface {
     /// Handles a sync alarm for the sync counter for this surface.
     ///
     /// If `new_value` is a valid ACK for the currently in-flight sync request, the pending
-    /// configure is applied.
+    /// configure is applied. Without one in flight, it may answer a request the client missed (late,
+    /// or one sent since without waiting): then the client is waited for again.
     ///
-    /// The caller is responsible for notifying the compositor that the sync was ACKed, and of the
-    /// new in-flight request, if any.
+    /// Returns whether the client answered a sync request. The caller is responsible for notifying
+    /// the compositor that the sync was ACKed, and of the new in-flight request, if any. A counter
+    /// that changes without answering a request (an extended counter counts every frame) is no ACK.
     pub(super) fn handle_sync_alarm(&self, new_value: Int64) -> bool {
         let new_value_raw = xsync_value(new_value);
 
@@ -811,7 +857,15 @@ impl X11Surface {
         state.counter_value = new_value;
         state.next_counter_value = value_to_xsync(new_value_raw.max(xsync_value(state.next_counter_value)));
 
-        if self.take_pending_sync_ack(&mut state, new_value_raw) {
+        if state.pending_sync_wait_value.is_none() {
+            let missed = state.missed_sync_wait_value.map(xsync_value);
+            let answered =
+                missed.is_some_and(|missed| Self::answers_sync_request(&state, new_value_raw, missed));
+            if answered {
+                state.missed_sync_wait_value = None;
+            }
+            answered
+        } else if self.take_pending_sync_ack(&mut state, new_value_raw) {
             self.finish_pending_sync(&mut state);
             true
         } else {
@@ -863,9 +917,20 @@ impl X11Surface {
         }
     }
 
-    /// Cleans up after a sync request times out.
+    /// Cleans up after a sync request times out. The client is not waited for again until it answers (see
+    /// [`X11Surface::configure_with_sync`]).
     pub(super) fn handle_sync_timeout(&self) {
-        self.finish_pending_sync(&mut self.state.lock().unwrap());
+        let mut state = self.state.lock().unwrap();
+        if state.missed_sync_wait_value.is_none() {
+            state.missed_sync_wait_value = state.pending_sync_wait_value;
+        }
+        self.finish_pending_sync(&mut state);
+    }
+
+    /// Whether the client did not answer a sync request before its timeout and has not answered one since: sync
+    /// requests do not hold back its commits until it does (see [`X11Surface::configure_with_sync`]).
+    pub fn sync_request_missed(&self) -> bool {
+        self.state.lock().unwrap().missed_sync_wait_value.is_some()
     }
 
     /// Tells Xwayland whether it may commit new buffers for this window (`_XWAYLAND_ALLOW_COMMITS`).
@@ -1950,6 +2015,7 @@ impl X11Surface {
 
             if counter != state.sync_counter {
                 state.sync_counter = counter;
+                state.missed_sync_wait_value = None;
                 self.destroy_sync_alarm(&mut state);
             }
 
