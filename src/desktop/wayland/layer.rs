@@ -60,7 +60,7 @@ pub fn layer_map_for_output(o: &Output) -> MutexGuard<'_, LayerMap> {
                             .size
                             .to_f64()
                             .to_logical(o.current_scale().fractional_scale())
-                            .to_i32_round();
+                            .to_i32_ceil();
                         o.current_transform().transform_size(logical_size)
                     })
                     .unwrap_or_else(|| (0, 0).into()),
@@ -261,7 +261,7 @@ impl LayerMap {
                             .size
                             .to_f64()
                             .to_logical(output.current_scale().fractional_scale())
-                            .to_i32_round();
+                            .to_i32_ceil();
                         output.current_transform().transform_size(logical_size)
                     })
                     .unwrap_or_else(|| (0, 0).into()),
