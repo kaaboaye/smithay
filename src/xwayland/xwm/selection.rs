@@ -3,6 +3,7 @@ use std::{
     fmt,
     os::fd::{BorrowedFd, OwnedFd},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use calloop::{LoopHandle, RegistrationToken};
@@ -49,11 +50,16 @@ pub struct XWmSelection {
 
 pub struct IncomingTransfer {
     pub token: Option<RegistrationToken>,
+    /// Removes the timer that closes this transfer once it is idle (see `SELECTION_IDLE_TIMEOUT`), so that a transfer
+    /// that ends wakes nothing up later.
+    pub idle_timer: Option<Box<dyn FnOnce()>>,
     pub window: OwnedX11Window,
 
     pub incr: bool,
     pub source_data: Vec<u8>,
     pub incr_done: bool,
+    /// When data last went in or out.
+    pub last_activity: Instant,
 }
 
 impl fmt::Debug for IncomingTransfer {
@@ -70,6 +76,7 @@ impl fmt::Debug for IncomingTransfer {
 
 impl IncomingTransfer {
     pub fn read_selection_prop(&mut self, reply: GetPropertyReply) {
+        self.last_activity = Instant::now();
         self.source_data.extend(&reply.value)
     }
 
@@ -80,6 +87,9 @@ impl IncomingTransfer {
 
         let len = rustix::io::write(fd, &self.source_data)?;
         self.source_data = self.source_data.split_off(len);
+        if len > 0 {
+            self.last_activity = Instant::now();
+        }
 
         Ok(self.source_data.is_empty())
     }
@@ -93,6 +103,9 @@ impl IncomingTransfer {
 
 impl Drop for IncomingTransfer {
     fn drop(&mut self) {
+        if let Some(remove) = self.idle_timer.take() {
+            remove();
+        }
         if self.token.is_some() {
             tracing::warn!(
                 ?self,
@@ -105,6 +118,9 @@ impl Drop for IncomingTransfer {
 pub struct OutgoingTransfer {
     pub conn: Arc<RustConnection>,
     pub token: Option<RegistrationToken>,
+    /// Removes the timer that closes this transfer once it is idle (see `SELECTION_IDLE_TIMEOUT`), so that a transfer
+    /// that ends wakes nothing up later.
+    pub idle_timer: Option<Box<dyn FnOnce()>>,
 
     pub incr: bool,
     pub source_data: Vec<u8>,
@@ -115,6 +131,8 @@ pub struct OutgoingTransfer {
     pub read_paused: bool,
     /// The final 0-byte data chunk has been sent, denoting the completion of this transfer
     pub sent_finished: bool,
+    /// When data last went in or out.
+    pub last_activity: Instant,
 }
 
 impl fmt::Debug for OutgoingTransfer {
@@ -155,6 +173,7 @@ impl OutgoingTransfer {
 
         let remaining = self.source_data.len();
         self.property_set = true;
+        self.last_activity = Instant::now();
         Ok(remaining)
     }
 
@@ -167,6 +186,9 @@ impl OutgoingTransfer {
 
 impl Drop for OutgoingTransfer {
     fn drop(&mut self) {
+        if let Some(remove) = self.idle_timer.take() {
+            remove();
+        }
         if self.token.is_some() {
             tracing::warn!(
                 ?self,
@@ -287,6 +309,7 @@ pub fn read_selection_callback(
     );
 
     transfer.source_data.extend_from_slice(&buf[..len]);
+    transfer.last_activity = Instant::now();
     if transfer.source_data.len() >= INCR_CHUNK_SIZE {
         if !transfer.incr {
             // start incr transfer

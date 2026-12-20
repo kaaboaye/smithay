@@ -50,6 +50,7 @@ use crate::{
 const BTN_LEFT: u32 = 0x110;
 const DND_VERSION: u32 = 5;
 const MIN_DND_VERSION: u32 = 2;
+const MAX_DND_TYPES: u32 = 256;
 
 #[derive(Debug)]
 pub struct XWmDnd {
@@ -127,6 +128,12 @@ impl XWmDnd {
         }
 
         self.selection.has_window(window)
+    }
+
+    pub fn is_drag_target(&self, window: X11Window) -> bool {
+        self.active_drag
+            .as_ref()
+            .is_some_and(|drag| *drag.target == window)
     }
 
     pub fn xfixes_selection_notify<D>(
@@ -413,6 +420,14 @@ impl XWmDnd {
             let data = enter_msg.as_data32();
 
             trace!("Got XDND enter msg: {:?}", data);
+            if data[0] != drag.owner {
+                debug!(
+                    source = data[0],
+                    owner = drag.owner,
+                    "Ignoring XDND enter from non-owner"
+                );
+                return Ok(());
+            }
             if drag_state.source.is_some_and(|w| w != data[0]) {
                 debug!(
                     "Received XdndEnter from unknown source (got: {}, state: {:?}), ignoring..",
@@ -420,7 +435,6 @@ impl XWmDnd {
                 );
                 return Ok(());
             }
-            drag_state.source = Some(data[0]);
             let source = data[0];
 
             let version = data[1] >> 24;
@@ -446,9 +460,12 @@ impl XWmDnd {
                         self.selection.atoms.XdndTypeList,
                         AtomEnum::ANY,
                         0,
-                        0x1fffffff,
+                        MAX_DND_TYPES,
                     )?
                     .reply()?;
+                if reply.type_ != AtomEnum::ATOM.into() || reply.bytes_after != 0 {
+                    return Ok(());
+                }
                 let Some(values) = reply.value32() else {
                     return Ok(());
                 };
@@ -460,6 +477,7 @@ impl XWmDnd {
                     .collect::<Result<Vec<_>, _>>()?
             };
 
+            drag_state.source = Some(source);
             drag_state.x11 = X11State::Active;
             drag_state.metadata.mime_types = mimes;
             drag_state.version = version;

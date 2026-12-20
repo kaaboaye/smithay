@@ -145,7 +145,12 @@ use crate::{
         xwayland_shell::{self, XWaylandShellHandler},
     },
 };
-use calloop::{Interest, LoopHandle, Mode, PostAction, generic::Generic, ping};
+use calloop::{
+    Interest, LoopHandle, Mode, PostAction,
+    generic::Generic,
+    ping,
+    timer::{TimeoutAction, Timer},
+};
 use portable_atomic::AtomicF64;
 use rustix::fs::OFlags;
 use std::{
@@ -161,9 +166,14 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tracing::{debug, debug_span, info, trace, warn};
 use wayland_server::{DisplayHandle, Resource};
+
+/// How long a selection transfer may go without progress on either side before it is closed: an X11 owner that never
+/// sends its last chunk, or a requestor that never deletes its property, would otherwise keep it open for good.
+const SELECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub use x11rb::protocol::xproto::Window as X11Window;
 use x11rb::{
@@ -1530,7 +1540,7 @@ impl X11Wm {
 }
 
 fn handle_event<D>(
-    loop_handle: &LoopHandle<'_, D>,
+    loop_handle: &LoopHandle<'static, D>,
     dh: &DisplayHandle,
     state: &mut D,
     xwm_id: XwmId,
@@ -2125,12 +2135,43 @@ where
                             .map_err(|err| err.error)?;
                         loop_handle.disable(&token)?;
 
+                        let timer_handle = loop_handle.clone();
+                        let idle_timer = loop_handle.insert_source(
+                            Timer::from_duration(SELECTION_IDLE_TIMEOUT),
+                            move |_, _, data| {
+                                let xwm = data.xwm_state(xwm_id);
+                                let selection = match atom {
+                                    x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
+                                    x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
+                                    _ => &mut xwm.dnd.selection,
+                                };
+                                let Some(transfer) = selection.incoming.get(&incoming_window) else {
+                                    return TimeoutAction::Drop;
+                                };
+                                let idle = transfer.last_activity.elapsed();
+                                if idle < SELECTION_IDLE_TIMEOUT {
+                                    return TimeoutAction::ToDuration(SELECTION_IDLE_TIMEOUT - idle);
+                                }
+                                warn!(
+                                    window = incoming_window,
+                                    "X11 selection owner stopped sending data"
+                                );
+                                let mut transfer = selection.incoming.remove(&incoming_window).unwrap();
+                                // This timer ends by returning `Drop`, not by removing itself.
+                                transfer.idle_timer = None;
+                                transfer.destroy(&timer_handle);
+                                TimeoutAction::Drop
+                            },
+                        )?;
+                        let handle = loop_handle.clone();
                         let transfer = IncomingTransfer {
                             token: Some(token),
+                            idle_timer: Some(Box::new(move || handle.remove(idle_timer))),
                             window,
                             incr: false,
                             source_data: Vec::new(),
                             incr_done: false,
+                            last_activity: Instant::now(),
                         };
                         selection.incoming.insert(incoming_window, transfer);
                         selection.incoming.get_mut(&incoming_window).unwrap()
@@ -2368,18 +2409,48 @@ where
                         };
 
                         debug!(requestor = n.requestor, ?mime_type, "Created outgoing transfer",);
+                        let requestor = n.requestor;
+                        let atom = n.selection;
+                        let timer_handle = loop_handle.clone();
+                        let idle_timer = loop_handle.insert_source(
+                            Timer::from_duration(SELECTION_IDLE_TIMEOUT),
+                            move |_, _, data| {
+                                let xwm = data.xwm_state(xwm_id);
+                                let selection = match atom {
+                                    x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
+                                    x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
+                                    _ => &mut xwm.dnd.selection,
+                                };
+                                let Some(transfer) = selection.outgoing.get(&requestor) else {
+                                    return TimeoutAction::Drop;
+                                };
+                                let idle = transfer.last_activity.elapsed();
+                                if idle < SELECTION_IDLE_TIMEOUT {
+                                    return TimeoutAction::ToDuration(SELECTION_IDLE_TIMEOUT - idle);
+                                }
+                                warn!(requestor, "X11 selection requestor stopped reading data");
+                                let mut transfer = selection.outgoing.remove(&requestor).unwrap();
+                                // This timer ends by returning `Drop`, not by removing itself.
+                                transfer.idle_timer = None;
+                                transfer.destroy(&timer_handle);
+                                TimeoutAction::Drop
+                            },
+                        )?;
+                        let handle = loop_handle.clone();
                         let transfer = OutgoingTransfer {
                             conn: conn.clone(),
                             incr: false,
                             token: Some(token),
+                            idle_timer: Some(Box::new(move || handle.remove(idle_timer))),
                             source_data: Vec::new(),
                             request: n,
                             property_set: false,
                             flush_property_on_delete: false,
                             read_paused: false,
                             sent_finished: false,
+                            last_activity: Instant::now(),
                         };
-                        selection.outgoing.insert(n.requestor, transfer);
+                        selection.outgoing.insert(requestor, transfer);
 
                         let selection_type = selection.type_();
                         drop(_guard);
@@ -2471,6 +2542,7 @@ where
                     None
                 } {
                     let transfer = selection.outgoing.get_mut(&n.window).unwrap();
+                    transfer.last_activity = Instant::now();
 
                     transfer.property_set = false;
                     if transfer.flush_property_on_delete {
@@ -2874,16 +2946,24 @@ where
                 }
                 // Dnd events incoming
                 x if x == xwm.atoms.XdndEnter => {
-                    xwm.dnd.handle_enter(msg.data)?;
+                    if xwm.dnd.is_drag_target(msg.window) {
+                        xwm.dnd.handle_enter(msg.data)?;
+                    }
                 }
                 x if x == xwm.atoms.XdndPosition => {
-                    xwm.dnd.handle_position(msg.data)?;
+                    if xwm.dnd.is_drag_target(msg.window) {
+                        xwm.dnd.handle_position(msg.data)?;
+                    }
                 }
                 x if x == xwm.atoms.XdndLeave => {
-                    xwm.dnd.handle_leave(msg.data)?;
+                    if xwm.dnd.is_drag_target(msg.window) {
+                        xwm.dnd.handle_leave(msg.data)?;
+                    }
                 }
                 x if x == xwm.atoms.XdndDrop => {
-                    xwm.dnd.handle_drop(msg.data)?;
+                    if xwm.dnd.is_drag_target(msg.window) {
+                        xwm.dnd.handle_drop(msg.data)?;
+                    }
                 }
                 x => {
                     debug!(
