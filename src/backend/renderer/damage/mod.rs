@@ -201,6 +201,8 @@ pub struct OutputDamageTracker {
     element_damage_index: Vec<usize>,
     element_opaque_regions: Vec<Rectangle<i32, Physical>>,
     element_visible_area_workhouse: Vec<Rectangle<i32, Physical>>,
+    /// The geometry of each element to be rendered, by its index among them: asked for once a frame.
+    render_element_geometry: Vec<Rectangle<i32, Physical>>,
     skip_unchanged: bool,
     span: tracing::Span,
 }
@@ -268,6 +270,7 @@ impl OutputDamageTracker {
             element_damage_index: Default::default(),
             element_opaque_regions: Default::default(),
             element_visible_area_workhouse: Default::default(),
+            render_element_geometry: Default::default(),
             skip_unchanged: false,
             span: info_span!("renderer_damage"),
         }
@@ -289,6 +292,7 @@ impl OutputDamageTracker {
             element_damage_index: Default::default(),
             element_opaque_regions: Default::default(),
             element_visible_area_workhouse: Default::default(),
+            render_element_geometry: Default::default(),
             last_state: Default::default(),
             skip_unchanged: false,
             span: info_span!("renderer_damage", output = output.name()),
@@ -312,6 +316,7 @@ impl OutputDamageTracker {
             opaque_regions_index: Default::default(),
             element_damage_index: Default::default(),
             element_visible_area_workhouse: Default::default(),
+            render_element_geometry: Default::default(),
             last_state: Default::default(),
             skip_unchanged: false,
         }
@@ -516,14 +521,17 @@ impl OutputDamageTracker {
         let mut element_damage = std::mem::take(&mut self.element_damage);
 
         let mut element_visible_area_workhouse = std::mem::take(&mut self.element_visible_area_workhouse);
+        let mut render_element_geometry = std::mem::take(&mut self.render_element_geometry);
+        render_element_geometry.clear();
         let mut render_element_z_index = 0;
         for element in elements.iter() {
             let element_id = element.id();
-            let element_loc = element.geometry(output_scale).loc;
+            let element_geometry = element.geometry(output_scale);
+            let element_loc = element_geometry.loc;
 
             // First test if the element overlaps with the output
             // if not we can skip it
-            let element_output_geometry = match element.geometry(output_scale).intersection(output_geo) {
+            let element_output_geometry = match element_geometry.intersection(output_geo) {
                 Some(geo) => geo,
                 None => continue,
             };
@@ -552,10 +560,9 @@ impl OutputDamageTracker {
             }
 
             let element_src = element.src();
-            let element_geometry = element.geometry(output_scale);
             let element_transform = element.transform();
             let element_alpha = element.alpha();
-            let element_last_state = self.last_state.elements.get(element.id());
+            let element_last_state = self.last_state.elements.get(element_id);
             let element_is_framebuffer_effect = element.is_framebuffer_effect();
 
             self.element_damage_index.push(self.damage.len());
@@ -585,10 +592,7 @@ impl OutputDamageTracker {
                 }
             } else {
                 let element_output_damage = element
-                    .damage_since(
-                        output_scale,
-                        self.last_state.elements.get(element_id).map(|s| s.last_commit),
-                    )
+                    .damage_since(output_scale, element_last_state.map(|s| s.last_commit))
                     .into_iter()
                     .map(|mut d| {
                         d.loc += element_loc;
@@ -614,27 +618,30 @@ impl OutputDamageTracker {
 
             render_element_z_index += 1;
             render_elements.push(element);
+            render_element_geometry.push(element_geometry);
 
-            if let Some(state) = element_render_states.states.get_mut(element_id) {
-                if matches!(state.presentation_state, RenderElementPresentationState::Skipped) {
-                    *state = RenderElementState::rendered(element_visible_area);
-                } else {
-                    state.visible_area += element_visible_area;
+            // One look-up: an element is mostly there once.
+            match element_render_states.states.entry(element_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let state = entry.get_mut();
+                    if matches!(state.presentation_state, RenderElementPresentationState::Skipped) {
+                        *state = RenderElementState::rendered(element_visible_area);
+                    } else {
+                        state.visible_area += element_visible_area;
+                    }
+                    if element_is_framebuffer_effect {
+                        // if we have multiple instance of the same Id, we need to force a call
+                        // to `capture_framebuffer` before both `draw`-calls, as we can't rely on the cache.
+                        static WARN_ONCE: Once = Once::new();
+                        WARN_ONCE.call_once(|| {
+                            warn!("Duplicated FramebufferEffect element. Re-capturing every frame");
+                        });
+                        state.needs_capture = true;
+                    }
                 }
-                if element_is_framebuffer_effect {
-                    // if we have multiple instance of the same Id, we need to force a call
-                    // to `capture_framebuffer` before both `draw`-calls, as we can't rely on the cache.
-                    static WARN_ONCE: Once = Once::new();
-                    WARN_ONCE.call_once(|| {
-                        warn!("Duplicated FramebufferEffect element. Re-capturing every frame");
-                    });
-                    state.needs_capture = true;
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(RenderElementState::rendered(element_visible_area));
                 }
-            } else {
-                element_render_states.states.insert(
-                    element_id.clone(),
-                    RenderElementState::rendered(element_visible_area),
-                );
             }
         }
         std::mem::swap(
@@ -720,7 +727,7 @@ impl OutputDamageTracker {
             } else {
                 self.opaque_regions_index[z_index].start
             };
-            let element_geometry = element.geometry(output_scale);
+            let element_geometry = render_element_geometry[z_index];
             // SAFETY: render_elements only contains elements overlapping with the output geometry
             let intersection = element_geometry.intersection(output_geo).unwrap();
             let element_state = element_render_states.states.get_mut(element.id()).unwrap();
@@ -755,6 +762,7 @@ impl OutputDamageTracker {
         if self.skip_unchanged && age > 1 && !self.damage.iter().any(|rect| rect.overlaps(output_geo)) {
             trace!("nothing new damaged, leaving the older framebuffer alone");
             self.damage.clear();
+            self.render_element_geometry = render_element_geometry;
             return element_render_states;
         }
 
@@ -800,6 +808,7 @@ impl OutputDamageTracker {
 
         if self.damage.is_empty() {
             trace!("nothing damaged, exiting early");
+            self.render_element_geometry = render_element_geometry;
             return element_render_states;
         }
 
@@ -814,7 +823,7 @@ impl OutputDamageTracker {
                     let id = elem.id();
                     let elem_src = elem.src();
                     let elem_alpha = elem.alpha();
-                    let elem_geometry = elem.geometry(output_scale);
+                    let elem_geometry = render_element_geometry[z_index];
                     let elem_transform = elem.transform();
                     let element_is_framebuffer_effect = elem.is_framebuffer_effect();
 
@@ -861,6 +870,7 @@ impl OutputDamageTracker {
             .extend(self.opaque_regions.iter().copied());
         self.last_state.opaque_regions.shrink_to_fit();
         self.last_state.clear_color = clear_color;
+        self.render_element_geometry = render_element_geometry;
 
         element_render_states
     }
