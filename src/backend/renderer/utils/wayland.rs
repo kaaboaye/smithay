@@ -8,7 +8,7 @@ use crate::{
     utils::{Buffer as BufferCoord, Coordinate, Logical, Physical, Point, Rectangle, Scale, Size, Transform},
     wayland::{
         compositor::{
-            self, BufferAssignment, Damage, RectangleKind, SUBSURFACE_ROLE, SubsurfaceCachedState,
+            self, BufferAssignment, Cacheable, Damage, RectangleKind, SUBSURFACE_ROLE, SubsurfaceCachedState,
             SurfaceAttributes, SurfaceData, TraversalAction, add_destruction_hook, is_sync_subsurface,
             with_surface_tree_downward, with_surface_tree_upward,
         },
@@ -27,7 +27,10 @@ use std::{
 
 use super::{CommitCounter, DamageBag, DamageSet, DamageSnapshot, SurfaceView};
 use tracing::{error, instrument, trace, warn};
-use wayland_server::protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface};
+use wayland_server::{
+    DisplayHandle,
+    protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+};
 
 /// Type stored in WlSurface states data_map
 ///
@@ -158,6 +161,15 @@ impl PartialEq<WlBuffer> for &Buffer {
 impl RendererSurfaceState {
     #[profiling::function]
     pub(crate) fn update_buffer(&mut self, states: &SurfaceData) {
+        // The copy of this commit's buffer made before the commit was applied, if there is one (see
+        // `release_pending_shm_buffer`). Only surfaces that ever had one have the state.
+        let early = if states.cached_state.has::<EarlyShmCopy>() {
+            states.cached_state.get::<EarlyShmCopy>().current().0.take()
+        } else {
+            None
+        };
+        let mut adopted = false;
+
         #[cfg(feature = "backend_drm")]
         let mut guard = states.cached_state.get::<DrmSyncobjCachedState>();
         #[cfg(feature = "backend_drm")]
@@ -180,22 +192,42 @@ impl RendererSurfaceState {
                 self.buffer_scale = attrs.buffer_scale;
                 self.buffer_transform = attrs.buffer_transform.into();
 
-                // The same buffer attached again after it was released early is busy again, and has to be
-                // released again.
-                if !self.buffer.as_ref().is_some_and(|b| b == buffer && !b.is_released()) {
+                if let Some(early) = early.filter(|early| early.buffer == buffer) {
+                    // The client has the buffer back already: the surface shows the copy.
                     self.buffer = Some(Buffer {
                         inner: Arc::new(InnerBuffer {
                             buffer,
-                            released: AtomicBool::new(false),
+                            released: AtomicBool::new(true),
                             #[cfg(feature = "backend_drm")]
                             acquire_point: syncobj_state.acquire_point.take(),
                             #[cfg(feature = "backend_drm")]
                             release_point: syncobj_state.release_point.take(),
                         }),
                     });
-                }
+                    self.textures = early.textures;
+                    adopted = true;
+                } else {
+                    // The same buffer attached again after it was released early is busy again, and has to be
+                    // released again.
+                    if !self
+                        .buffer
+                        .as_ref()
+                        .is_some_and(|b| b == buffer && !b.is_released())
+                    {
+                        self.buffer = Some(Buffer {
+                            inner: Arc::new(InnerBuffer {
+                                buffer,
+                                released: AtomicBool::new(false),
+                                #[cfg(feature = "backend_drm")]
+                                acquire_point: syncobj_state.acquire_point.take(),
+                                #[cfg(feature = "backend_drm")]
+                                release_point: syncobj_state.release_point.take(),
+                            }),
+                        });
+                    }
 
-                self.textures.clear();
+                    self.textures.clear();
+                }
             }
             Some(BufferAssignment::Removed) => {
                 self.reset();
@@ -230,6 +262,13 @@ impl RendererSurfaceState {
                 .intersection(Rectangle::from_size(buffer_dimensions))
             });
             self.damage.add(buffer_damage);
+        }
+        if adopted {
+            // The copy holds everything up to this commit.
+            let commit = self.damage.current_commit();
+            for context in self.textures.keys() {
+                self.renderer_seen.insert(context.clone(), commit);
+            }
         }
 
         // if the buffer or our view changed rebuild our opaque regions
@@ -588,6 +627,101 @@ where
     }
 
     Ok(())
+}
+
+/// The copy of a surface's shm buffer made before the commit that attaches it was applied (see
+/// [`release_pending_shm_buffer`]). It goes through the surface's cached state with that commit.
+#[derive(Default)]
+struct EarlyShmCopy(Option<EarlyShmCopyInner>);
+
+struct EarlyShmCopyInner {
+    buffer: WlBuffer,
+    textures: HashMap<ErasedContextId, Box<dyn Any>, foldhash::fast::RandomState>,
+}
+
+/// SAFETY: As for [`RendererSurfaceState`], only the textures are not `Send`, and the renderers guard them.
+unsafe impl Send for EarlyShmCopy {}
+
+impl Cacheable for EarlyShmCopy {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        Self(self.0.take())
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        // Each commit has its own: one without must not show the copy of an earlier one.
+        *into = self;
+    }
+}
+
+/// Copies the shm buffer that the commit being made attaches to a surface that shows nothing yet into `renderer`,
+/// and gives the buffer back to the client at once (`wl_buffer.release`), before the commit is applied.
+///
+/// Call it from a pre-commit hook ([`add_pre_commit_hook`](compositor::add_pre_commit_hook)) of a commit the
+/// compositor holds back (with a [`Blocker`](compositor::Blocker)) while it lets the client draw its next frame
+/// (its frame callback): the client can draw that into the same buffer instead of taking another one. Once the
+/// commit is applied, the surface shows the copy, as if [`RendererSurfaceState::release_shm_buffer`] had been
+/// called then.
+///
+/// Only for a surface that shows nothing and has no commits held back already: renderers copy a buffer into the
+/// texture the surface shows where that has the same size, which would show the buffer before its commit. As for
+/// [`RendererSurfaceState::release_shm_buffer`], only with renderers that copy shm buffers into textures of their
+/// own, and only if every renderer that is going to draw the surface is this one: others cannot import the buffer
+/// anymore and do not draw the surface until its next commit.
+///
+/// Returns whether the buffer went back to the client. Buffers that are not shm buffers are left alone.
+pub fn release_pending_shm_buffer<R>(renderer: &mut R, states: &SurfaceData) -> Result<bool, R::Error>
+where
+    R: Renderer + ImportAll,
+    R::TextureId: 'static,
+{
+    let shows = states
+        .data_map
+        .get::<RendererSurfaceStateUserData>()
+        .is_some_and(|data| data.lock().unwrap().buffer.is_some());
+    if shows {
+        return Ok(false);
+    }
+    let buffer = {
+        let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+        if attributes.has_queued() {
+            return Ok(false);
+        }
+        match &attributes.pending().buffer {
+            Some(BufferAssignment::NewBuffer(buffer))
+                if matches!(buffer_type(buffer), Some(BufferType::Shm)) =>
+            {
+                buffer.clone()
+            }
+            _ => return Ok(false),
+        }
+    };
+    // Explicit synchronization is for dmabufs only; its release point says when the buffer is free.
+    #[cfg(feature = "backend_drm")]
+    if states
+        .cached_state
+        .get::<DrmSyncobjCachedState>()
+        .pending()
+        .release_point
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let Some(size) = buffer_dimensions(&buffer) else {
+        return Ok(false);
+    };
+    let texture = match renderer.import_buffer(&buffer, Some(states), &[Rectangle::from_size(size)]) {
+        Some(Ok(texture)) => texture,
+        Some(Err(err)) => return Err(err),
+        None => return Ok(false),
+    };
+    let mut textures = HashMap::default();
+    textures.insert(renderer.context_id().erased(), Box::new(texture) as Box<dyn Any>);
+    states.cached_state.get::<EarlyShmCopy>().pending().0 = Some(EarlyShmCopyInner {
+        buffer: buffer.clone(),
+        textures,
+    });
+    buffer.release();
+    Ok(true)
 }
 
 /// Imports buffers of a surface and its subsurfaces using a given [`Renderer`].

@@ -91,6 +91,11 @@ impl<T> CachedState<T> {
     pub fn pending(&mut self) -> &mut T {
         &mut self.pending
     }
+
+    /// Whether states that were committed are still waiting to be applied (held back by a blocker).
+    pub(crate) fn has_queued(&self) -> bool {
+        !self.cache.is_empty()
+    }
 }
 
 trait Cache: Downcast {
