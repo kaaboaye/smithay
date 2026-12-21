@@ -1,6 +1,6 @@
 //! Various utilities used for user data implementations
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::mem::ManuallyDrop;
 use std::sync::OnceLock;
 use std::thread::{self, ThreadId};
@@ -108,7 +108,15 @@ impl Drop for UserData {
 /// of different types. It behaves similarly to a `TypeMap`.
 #[derive(Debug)]
 pub struct UserDataMap {
-    list: AppendList<UserData>,
+    list: AppendList<Entry>,
+}
+
+/// A value of the map with its type, so that a lookup passes over values of other types without asking each of them
+/// (a call through its vtable) what it is.
+#[derive(Debug)]
+struct Entry {
+    type_id: TypeId,
+    data: UserData,
 }
 
 impl UserDataMap {
@@ -124,8 +132,12 @@ impl UserDataMap {
     /// Will return `None` if no value of type `T` is stored in this `UserDataMap`
     /// and accessible from this thread
     pub fn get<T: 'static>(&self) -> Option<&T> {
-        for user_data in &self.list {
-            if let Some(val) = user_data.get::<T>() {
+        let wanted = TypeId::of::<T>();
+        for entry in &self.list {
+            if entry.type_id != wanted {
+                continue;
+            }
+            if let Some(val) = entry.data.get::<T>() {
                 return Some(val);
             }
         }
@@ -141,7 +153,7 @@ impl UserDataMap {
                 self.insert(init);
 
                 // Return it again immediately.
-                self.list.iter().last().and_then(|data| data.get::<T>()).unwrap()
+                self.list.iter().last().and_then(|entry| entry.data.get::<T>()).unwrap()
             }
         }
     }
@@ -155,7 +167,7 @@ impl UserDataMap {
                 self.insert_threadsafe(init);
 
                 // Return it again immediately.
-                self.list.iter().last().and_then(|data| data.get::<T>()).unwrap()
+                self.list.iter().last().and_then(|entry| entry.data.get::<T>()).unwrap()
             }
         }
     }
@@ -201,14 +213,20 @@ impl UserDataMap {
     fn insert<T: 'static, F: FnOnce() -> T>(&self, init: F) {
         let data = UserData::new();
         data.set(init);
-        self.list.append(data);
+        self.list.append(Entry {
+            type_id: TypeId::of::<T>(),
+            data,
+        });
     }
 
     /// Insert a value into the user data.
     fn insert_threadsafe<T: Send + Sync + 'static, F: FnOnce() -> T>(&self, init: F) {
         let data = UserData::new();
         data.set_threadsafe(init);
-        self.list.append(data);
+        self.list.append(Entry {
+            type_id: TypeId::of::<T>(),
+            data,
+        });
     }
 }
 
