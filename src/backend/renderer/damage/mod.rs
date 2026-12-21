@@ -186,6 +186,15 @@ struct RendererState {
     old_damage: VecDeque<Vec<Rectangle<i32, Physical>>>,
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     clear_color: Option<Color32F>,
+    /// True when the last committed frame had unique element ids and no framebuffer effects, and
+    /// `self.opaque_regions`, `self.opaque_regions_index`, and `self.render_element_geometry`
+    /// still match that frame.
+    fast_path: bool,
+    /// Input elements skipped (out of output or fully occluded) during the last fast-path-eligible
+    /// frame: `(input_index, id, geometry)`.
+    fast_skipped: Vec<(usize, Id, Rectangle<i32, Physical>)>,
+    /// Cached `RenderElementStates` from the last fast-path-eligible frame.
+    element_render_states: RenderElementStates,
 }
 
 /// Damage tracker for a single output
@@ -492,6 +501,191 @@ impl OutputDamageTracker {
         }
     }
 
+    /// Fast path for [`Self::damage_output_internal`] when every element stays in the same slot with
+    /// the same geometry, source, transform, alpha, and opaque regions (e.g. typing, cursor blink,
+    /// clock update, or video playback): avoids O(N^2) opaque subtraction, redundant `damage_since`
+    /// and `opaque_regions` queries on unchanged elements, and rebuilding `RenderElementStates`.
+    ///
+    /// Returns `Some(states)` if the fast path handled the frame, or `None` (leaving `self.last_state`,
+    /// `self.opaque_regions`, `self.opaque_regions_index`, `self.render_element_geometry`, and
+    /// `render_elements` untouched) to fall back to the full pass.
+    #[allow(clippy::too_many_arguments)]
+    fn try_damage_fast_path<'a, E>(
+        &mut self,
+        age: usize,
+        elements: &'a [E],
+        output_scale: Scale<f64>,
+        output_transform: Transform,
+        output_geo: Rectangle<i32, Physical>,
+        clear_color: Option<Color32F>,
+        render_elements: &mut Vec<&'a E>,
+        with_states: Option<&RenderElementStates>,
+    ) -> Option<RenderElementStates>
+    where
+        E: Element,
+    {
+        if !self.last_state.fast_path
+            || with_states.is_some()
+            || elements.len() != self.last_state.elements.len() + self.last_state.fast_skipped.len()
+            || self.last_state.size != Some(output_geo.size)
+            || self.last_state.transform != Some(output_transform)
+            || self.last_state.clear_color != clear_color
+        {
+            return None;
+        }
+
+        self.damage.clear();
+        let mut changed_commits: SmallVec<[(usize, CommitCounter); 4]> = SmallVec::new();
+        let mut z_index = 0usize;
+        let mut skip_cursor = 0usize;
+        let has_skipped = !self.last_state.fast_skipped.is_empty();
+
+        for (input_index, element) in elements.iter().enumerate() {
+            if has_skipped
+                && let Some((skipped_index, skipped_id, skipped_geo)) =
+                    self.last_state.fast_skipped.get(skip_cursor)
+                && *skipped_index == input_index
+            {
+                if element.id() != skipped_id || element.geometry(output_scale) != *skipped_geo {
+                    return None;
+                }
+                skip_cursor += 1;
+                continue;
+            }
+
+            let (last_id, last_state) = self.last_state.elements.get_index(z_index)?;
+            if element.id() != last_id {
+                return None;
+            }
+            let element_geometry = element.geometry(output_scale);
+            let instance = &last_state.last_instances[0];
+            if !instance.matches(
+                element.src(),
+                element_geometry,
+                element.transform(),
+                element.alpha(),
+                z_index,
+                element.is_framebuffer_effect(),
+            ) {
+                return None;
+            }
+
+            let current_commit = element.current_commit();
+            if current_commit != last_state.last_commit {
+                let expected = &self.opaque_regions[self.opaque_regions_index[z_index].clone()];
+                let mut actual = element
+                    .opaque_regions(output_scale)
+                    .into_iter()
+                    .map(|mut region| {
+                        region.loc += element_geometry.loc;
+                        region
+                    })
+                    .filter_map(|geo| geo.intersection(output_geo));
+                for &exp in expected {
+                    if actual.next() != Some(exp) {
+                        return None;
+                    }
+                }
+                if actual.next().is_some() {
+                    return None;
+                }
+
+                let element_loc = element_geometry.loc;
+                self.damage.extend(
+                    element
+                        .damage_since(output_scale, Some(last_state.last_commit))
+                        .into_iter()
+                        .map(|mut d| {
+                            d.loc += element_loc;
+                            d
+                        })
+                        .filter_map(|geo| geo.intersection(output_geo)),
+                );
+                changed_commits.push((z_index, current_commit));
+            } else if cfg!(debug_assertions) {
+                let expected = &self.opaque_regions[self.opaque_regions_index[z_index].clone()];
+                let actual: Vec<_> = element
+                    .opaque_regions(output_scale)
+                    .into_iter()
+                    .map(|mut region| {
+                        region.loc += element_geometry.loc;
+                        region
+                    })
+                    .filter_map(|geo| geo.intersection(output_geo))
+                    .collect();
+                debug_assert_eq!(expected, actual.as_slice());
+            }
+
+            z_index += 1;
+        }
+
+        if has_skipped {
+            let mut skip_cursor = 0usize;
+            for (input_index, element) in elements.iter().enumerate() {
+                if self
+                    .last_state
+                    .fast_skipped
+                    .get(skip_cursor)
+                    .is_some_and(|(idx, _, _)| *idx == input_index)
+                {
+                    skip_cursor += 1;
+                } else {
+                    render_elements.push(element);
+                }
+            }
+        } else {
+            render_elements.extend(elements.iter());
+        }
+
+        if self.skip_unchanged && age > 1 && !self.damage.iter().any(|rect| rect.overlaps(output_geo)) {
+            trace!("nothing new damaged, leaving the older framebuffer alone");
+            self.damage.clear();
+            return Some(self.last_state.element_render_states.clone());
+        }
+
+        let mut new_damage = self.damage.clone();
+        new_damage.shrink_to_fit();
+
+        if age > 0 && self.last_state.old_damage.len() >= age {
+            trace!("age of {} recent enough, using old damage", age);
+            self.last_state.old_damage.truncate(age);
+            self.damage
+                .extend(self.last_state.old_damage.iter().take(age - 1).flatten().copied());
+        } else {
+            trace!(
+                "no old damage available, re-render everything. age: {} old_damage len: {}",
+                age,
+                self.last_state.old_damage.len(),
+            );
+            self.last_state.old_damage.truncate(MAX_AGE);
+            self.damage.clear();
+            self.damage.push(output_geo);
+        }
+
+        self.damage.retain_mut(|rect| {
+            if let Some(intersected) = rect.intersection(output_geo) {
+                *rect = intersected;
+                true
+            } else {
+                false
+            }
+        });
+
+        self.damage_shaper.shape_damage(&mut self.damage);
+
+        if self.damage.is_empty() {
+            trace!("nothing damaged, exiting early");
+            return Some(self.last_state.element_render_states.clone());
+        }
+
+        for (z_index, commit) in changed_commits {
+            self.last_state.elements[z_index].last_commit = commit;
+        }
+        self.last_state.old_damage.push_front(new_damage);
+
+        Some(self.last_state.element_render_states.clone())
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[profiling::function]
     fn damage_output_internal<'a, E>(
@@ -508,6 +702,19 @@ impl OutputDamageTracker {
     where
         E: Element,
     {
+        if let Some(states) = self.try_damage_fast_path(
+            age,
+            elements,
+            output_scale,
+            output_transform,
+            output_geo,
+            clear_color,
+            render_elements,
+            with_states,
+        ) {
+            return states;
+        }
+
         self.damage.clear();
         self.opaque_regions.clear();
         self.opaque_regions_index.clear();
@@ -527,7 +734,10 @@ impl OutputDamageTracker {
         // The same elements as last time, in the same order and places, each once: then their states are kept and
         // only their commits move on, and none is gone.
         let mut elements_unchanged = true;
-        for element in elements.iter() {
+        let mut all_unique = true;
+        let mut has_framebuffer_effect = false;
+        let mut fast_skipped: Vec<(usize, Id, Rectangle<i32, Physical>)> = Vec::new();
+        for (input_index, element) in elements.iter().enumerate() {
             let element_id = element.id();
             let element_geometry = element.geometry(output_scale);
             let element_loc = element_geometry.loc;
@@ -536,7 +746,10 @@ impl OutputDamageTracker {
             // if not we can skip it
             let element_output_geometry = match element_geometry.intersection(output_geo) {
                 Some(geo) => geo,
-                None => continue,
+                None => {
+                    fast_skipped.push((input_index, element_id.clone(), element_geometry));
+                    continue;
+                }
             };
 
             // Then test if the element is completely hidden behind opaque regions
@@ -562,6 +775,9 @@ impl OutputDamageTracker {
                     element_render_states
                         .states
                         .insert(element_id.clone(), RenderElementState::skipped());
+                    fast_skipped.push((input_index, element_id.clone(), element_geometry));
+                } else {
+                    all_unique = false;
                 }
                 continue;
             }
@@ -578,6 +794,7 @@ impl OutputDamageTracker {
                 .map(|(_, state)| state);
             let element_last_state = indexed_state.or_else(|| self.last_state.elements.get(element_id));
             let element_is_framebuffer_effect = element.is_framebuffer_effect();
+            has_framebuffer_effect |= element_is_framebuffer_effect;
 
             self.element_damage_index.push(self.damage.len());
             if element_last_state
@@ -641,6 +858,7 @@ impl OutputDamageTracker {
             // One look-up: an element is mostly there once.
             match element_render_states.states.entry(element_id.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    all_unique = false;
                     let state = entry.get_mut();
                     if matches!(state.presentation_state, RenderElementPresentationState::Skipped) {
                         *state = RenderElementState::rendered(element_visible_area);
@@ -786,6 +1004,7 @@ impl OutputDamageTracker {
             trace!("nothing new damaged, leaving the older framebuffer alone");
             self.damage.clear();
             self.render_element_geometry = render_element_geometry;
+            self.last_state.fast_path = false;
             return element_render_states;
         }
 
@@ -832,6 +1051,7 @@ impl OutputDamageTracker {
         if self.damage.is_empty() {
             trace!("nothing damaged, exiting early");
             self.render_element_geometry = render_element_geometry;
+            self.last_state.fast_path = false;
             return element_render_states;
         }
 
@@ -901,6 +1121,15 @@ impl OutputDamageTracker {
         self.last_state.opaque_regions.shrink_to_fit();
         self.last_state.clear_color = clear_color;
         self.render_element_geometry = render_element_geometry;
+        let can_fast_path = all_unique && !has_framebuffer_effect && self.last_state.elements.len() == render_elements.len();
+        self.last_state.fast_path = can_fast_path;
+        if can_fast_path {
+            self.last_state.fast_skipped = fast_skipped;
+            self.last_state.element_render_states = element_render_states.clone();
+        } else {
+            self.last_state.fast_skipped.clear();
+            self.last_state.element_render_states.states.clear();
+        }
 
         element_render_states
     }
@@ -952,11 +1181,29 @@ impl OutputDamageTracker {
                 debug_assert_eq!(element_geometry, element.geometry(output_scale));
 
                 element_damage.clear();
-                element_damage.extend(
-                    self.damage
-                        .iter()
-                        .filter_map(|d| d.intersection(element_geometry)),
-                );
+                if let [single] = self.damage.as_slice() {
+                    let Some(hit) = single.intersection(element_geometry) else {
+                        trace!(
+                            "skipping rendering element {:?} with geometry {:?}, no damage",
+                            element_id, element_geometry
+                        );
+                        continue;
+                    };
+                    element_damage.push(hit);
+                } else {
+                    element_damage.extend(
+                        self.damage
+                            .iter()
+                            .filter_map(|d| d.intersection(element_geometry)),
+                    );
+                    if element_damage.is_empty() {
+                        trace!(
+                            "skipping rendering element {:?} with geometry {:?}, no damage",
+                            element_id, element_geometry
+                        );
+                        continue;
+                    }
+                }
 
                 let element_opaque_regions_range = &self.opaque_regions_index[z_index];
                 element_damage = Rectangle::subtract_rects_many_in_place(
@@ -965,10 +1212,6 @@ impl OutputDamageTracker {
                         .iter()
                         .copied(),
                 );
-                element_damage.iter_mut().for_each(|d| {
-                    d.loc -= element_geometry.loc;
-                });
-
                 if element_damage.is_empty() {
                     trace!(
                         "skipping rendering element {:?} with geometry {:?}, no damage",
@@ -976,6 +1219,9 @@ impl OutputDamageTracker {
                     );
                     continue;
                 }
+                element_damage.iter_mut().for_each(|d| {
+                    d.loc -= element_geometry.loc;
+                });
 
                 element_opaque_regions.clear();
                 element_opaque_regions.extend(
@@ -1047,9 +1293,10 @@ mod tests {
             Kind,
             solid::{SolidColorBuffer, SolidColorRenderElement},
         },
-        test::{DummyFramebuffer, DummyRenderer},
+        test::{DummyError, DummyFrame, DummyFramebuffer, DummyRenderer},
+        utils::OpaqueRegions,
     };
-    use crate::utils::Point;
+    use crate::utils::{Logical, Point};
 
     fn render(tracker: &mut OutputDamageTracker, age: usize, element: &SolidColorRenderElement) -> bool {
         let mut renderer = DummyRenderer;
@@ -1181,5 +1428,216 @@ mod tests {
         assert_eq!(damage(&mut tracker, 1, &[at(&a, 10, 10), at(&a, 300, 10)]), both);
         assert_eq!(damage(&mut tracker, 1, &[at(&a, 300, 10)]), both);
         assert_eq!(damage(&mut tracker, 1, &[at(&a, 300, 10)]), []);
+    }
+
+    /// An element with an opaque region of its own, apart from its alpha, as a surface has with its buffer.
+    struct Tile {
+        id: Id,
+        geometry: Rectangle<i32, Physical>,
+        commit: CommitCounter,
+        opaque: bool,
+        alpha: f32,
+    }
+
+    impl Element for Tile {
+        fn id(&self) -> &Id {
+            &self.id
+        }
+
+        fn current_commit(&self) -> CommitCounter {
+            self.commit
+        }
+
+        fn src(&self) -> Rectangle<f64, BufferCoords> {
+            Rectangle::from_size((f64::from(self.geometry.size.w), f64::from(self.geometry.size.h)).into())
+        }
+
+        fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+            self.geometry
+        }
+
+        fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+            if self.opaque {
+                OpaqueRegions::from_slice(&[Rectangle::from_size(self.geometry.size)])
+            } else {
+                OpaqueRegions::default()
+            }
+        }
+
+        fn alpha(&self) -> f32 {
+            self.alpha
+        }
+    }
+
+    impl RenderElement<DummyRenderer> for Tile {
+        fn draw(
+            &self,
+            _frame: &mut DummyFrame,
+            _src: Rectangle<f64, BufferCoords>,
+            _dst: Rectangle<i32, Physical>,
+            _damage: &[Rectangle<i32, Physical>],
+            _opaque_regions: &[Rectangle<i32, Physical>],
+            _cache: Option<&UserDataMap>,
+        ) -> Result<(), DummyError> {
+            Ok(())
+        }
+    }
+
+    /// The fast path of `damage_output_internal` (the same elements in the same places as in the frame before) gives
+    /// the damage and element states the full pass gives, frame by frame, through random changes of the elements and
+    /// of the output.
+    #[test]
+    fn the_fast_path_gives_what_the_full_pass_gives() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        /// What a client shows: its contents, their size and whether they are opaque.
+        struct Contents {
+            id: Id,
+            size: (i32, i32),
+            commit: CommitCounter,
+            opaque: bool,
+        }
+        /// Where they are shown, and how translucent.
+        struct Piece {
+            contents: usize,
+            at: (i32, i32),
+            alpha: f32,
+        }
+        let mut renderer = DummyRenderer;
+        let mut framebuffer = DummyFramebuffer;
+        for skip_unchanged in [false, true] {
+            let mut fast = OutputDamageTracker::new((640, 480), 1.0, Transform::Normal);
+            let mut full = OutputDamageTracker::new((640, 480), 1.0, Transform::Normal);
+            fast.set_skip_unchanged(skip_unchanged);
+            full.set_skip_unchanged(skip_unchanged);
+            let mut contents: Vec<Contents> = (0..8)
+                .map(|i| Contents {
+                    id: Id::new(),
+                    size: if i == 0 { (200, 200) } else { (60 + 20 * i, 120) },
+                    commit: CommitCounter::default(),
+                    opaque: i % 3 == 0,
+                })
+                .collect();
+            // Front to back: one behind the first, one off the output, some partly off it.
+            let mut pieces: Vec<Piece> = (0..8)
+                .map(|i| Piece {
+                    contents: i,
+                    at: match i {
+                        0 => (50, 50),
+                        1 => (80, 80),
+                        2 => (700, 50),
+                        _ => ((i as i32 * 70) % 500 - 30, (i as i32 * 50) % 340),
+                    },
+                    alpha: 1.0,
+                })
+                .collect();
+            let mut clear = [0.0f32, 0.0, 0.0, 1.0];
+            let mut eligible = 0;
+            let steps = 3000;
+            for step in 0..steps {
+                match next(20) {
+                    // Mostly a new picture of one of them (typing, a video), as opaque as before.
+                    0..=7 => contents[next(8)].commit.increment(),
+                    // No longer opaque, or opaque now: often the one in front, which may hide others.
+                    8..=10 => {
+                        let front = pieces.first().map(|p| p.contents).filter(|_| next(2) == 0);
+                        let changed = &mut contents[front.unwrap_or_else(|| next(8))];
+                        changed.opaque = !changed.opaque;
+                        changed.commit.increment();
+                    }
+                    11 => {}
+                    12 if !pieces.is_empty() => {
+                        let piece = next(pieces.len());
+                        pieces[piece].at = (next(760) as i32 - 60, next(560) as i32 - 40);
+                    }
+                    // Behind the one in front.
+                    13 if pieces.len() > 1 => {
+                        let piece = 1 + next(pieces.len() - 1);
+                        pieces[piece].at = (pieces[0].at.0 + next(40) as i32, pieces[0].at.1 + next(40) as i32);
+                    }
+                    14 if pieces.len() > 1 => {
+                        let (a, b) = (next(pieces.len()), next(pieces.len()));
+                        pieces.swap(a, b);
+                    }
+                    // Gone, or one more: of contents that may be shown already (two instances of one id).
+                    15 => {
+                        if pieces.len() > 2 && next(2) == 0 {
+                            pieces.remove(next(pieces.len()));
+                        } else {
+                            let at = (next(700) as i32 - 30, next(500) as i32 - 20);
+                            pieces.insert(next(pieces.len() + 1), Piece { contents: next(8), at, alpha: 1.0 });
+                        }
+                    }
+                    16 if !pieces.is_empty() => {
+                        let piece = next(pieces.len());
+                        pieces[piece].alpha = if pieces[piece].alpha < 1.0 { 1.0 } else { 0.6 };
+                    }
+                    17 => {
+                        let changed = &mut contents[next(8)];
+                        changed.size = (40 + next(200) as i32, 40 + next(200) as i32);
+                        changed.commit.increment();
+                    }
+                    18 => clear[next(3)] = next(10) as f32 / 10.0,
+                    _ => {
+                        let size = [(640, 480), (800, 600)][next(2)];
+                        let scale = [1.0, 2.0, 1.5][next(3)];
+                        let transform = [Transform::Normal, Transform::_90, Transform::_180, Transform::Flipped270][next(4)];
+                        for tracker in [&mut fast, &mut full] {
+                            tracker.mode = OutputModeSource::Static {
+                                size: size.into(),
+                                scale: Scale::from(scale),
+                                transform,
+                            };
+                        }
+                    }
+                }
+                let OutputModeSource::Static { scale, .. } = fast.mode else {
+                    unreachable!()
+                };
+                let elements: Vec<Tile> = pieces
+                    .iter()
+                    .map(|piece| {
+                        let shown = &contents[piece.contents];
+                        let size = Size::<i32, Logical>::from(shown.size).to_physical_precise_round(scale);
+                        Tile {
+                            id: shown.id.clone(),
+                            geometry: Rectangle::new(piece.at.into(), size),
+                            commit: shown.commit,
+                            opaque: shown.opaque,
+                            alpha: piece.alpha,
+                        }
+                    })
+                    .collect();
+                let age = if step == 0 { 0 } else { next(4) };
+                eligible += usize::from(fast.last_state.fast_path);
+                full.last_state.fast_path = false;
+                let fast_frame = fast
+                    .render_output(&mut renderer, &mut framebuffer, age, &elements, clear)
+                    .unwrap();
+                let full_frame = full
+                    .render_output(&mut renderer, &mut framebuffer, age, &elements, clear)
+                    .unwrap();
+                let what = format!("step {step}, skip_unchanged {skip_unchanged}, age {age}");
+                assert_eq!(fast_frame.damage, full_frame.damage, "{what}");
+                let states = |frame: &RenderOutputResult<'_>| {
+                    let mut states: Vec<_> = frame
+                        .states
+                        .states
+                        .iter()
+                        .map(|(id, s)| (format!("{id:?}"), s.visible_area, s.presentation_state, s.needs_capture))
+                        .collect();
+                    states.sort_by(|a, b| a.0.cmp(&b.0));
+                    states
+                };
+                assert_eq!(states(&fast_frame), states(&full_frame), "{what}");
+            }
+            // Else this compared the full pass with itself.
+            assert!(eligible > steps / 5, "the fast path was tried in {eligible} of {steps} frames");
+        }
     }
 }
