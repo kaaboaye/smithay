@@ -162,7 +162,7 @@ use crate::{
             Bind, Color32F, DebugFlags, Renderer, RendererSuper, Texture, buffer_y_inverted,
             damage::{Error as OutputDamageTrackerError, OutputDamageTracker},
             element::{
-                Element, Id, Kind, RenderElement, RenderElementPresentationState, RenderElementState,
+                Element, Id, IdHasher, Kind, RenderElement, RenderElementPresentationState, RenderElementState,
                 RenderElementStates, RenderingReason, UnderlyingStorage,
             },
             sync::SyncPoint,
@@ -1132,8 +1132,8 @@ where
     cursor_size: Size<i32, Physical>,
     cursor_state: Option<CursorState<G>>,
 
-    element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
-    previous_element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+    element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
+    previous_element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     element_opaque_regions_workhouse: Vec<Rectangle<i32, Physical>>,
 
@@ -1321,8 +1321,8 @@ where
                         output_mode_source,
                         planes,
                         overlay_plane_element_ids,
-                        element_states: IndexMap::new(),
-                        previous_element_states: IndexMap::new(),
+                        element_states: IndexMap::default(),
+                        previous_element_states: IndexMap::default(),
                         opaque_regions: Vec::new(),
                         element_opaque_regions_workhouse: Vec::new(),
                         supports_fencing,
@@ -1506,8 +1506,8 @@ where
             output_mode_source,
             planes,
             overlay_plane_element_ids,
-            element_states: IndexMap::new(),
-            previous_element_states: IndexMap::new(),
+            element_states: IndexMap::default(),
+            previous_element_states: IndexMap::default(),
             opaque_regions: Vec::new(),
             element_opaque_regions_workhouse: Vec::new(),
             supports_fencing,
@@ -1834,7 +1834,7 @@ where
         let mut element_states = std::mem::take(&mut self.element_states);
         element_states.reserve(std::cmp::min(elements.len(), self.planes.overlay.len()));
         let mut render_element_states = RenderElementStates {
-            states: HashMap::with_capacity(elements.len()),
+            states: HashMap::with_capacity_and_hasher(elements.len(), Default::default()),
         };
 
         // So first we want to create a clean state, for that we have to reset all overlay and cursor planes
@@ -3095,7 +3095,7 @@ where
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
         element_is_opaque: bool,
-        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
         primary_plane_elements: &[&'a E],
         scale: Scale<f64>,
         frame_state: &mut CompositorFrameState<A, F>,
@@ -3199,7 +3199,7 @@ where
         element: &'a E,
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
-        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
         scale: Scale<f64>,
         frame_state: &mut CompositorFrameState<A, F>,
         output_transform: Transform,
@@ -3773,7 +3773,7 @@ where
         element: &E,
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
-        element_states: &'a mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+        element_states: &'a mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
         frame_state: &mut CompositorFrameState<A, F>,
         output_transform: Transform,
         output_geometry: Rectangle<i32, Physical>,
@@ -4027,7 +4027,7 @@ where
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
         element_is_opaque: bool,
-        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>,
+        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
         primary_plane_elements: &[&'a E],
         scale: Scale<f64>,
         frame_state: &mut CompositorFrameState<A, F>,

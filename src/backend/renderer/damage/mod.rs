@@ -111,7 +111,7 @@ use crate::{
 
 use super::{
     Color32F,
-    element::{Element, Id, RenderElement, RenderElementState, RenderElementStates},
+    element::{Element, Id, IdHasher, RenderElement, RenderElementState, RenderElementStates},
     sync::SyncPoint,
     utils::CommitCounter,
 };
@@ -181,8 +181,8 @@ impl ElementState {
 struct RendererState {
     transform: Option<Transform>,
     size: Option<Size<i32, Physical>>,
-    elements: IndexMap<Id, ElementState>,
-    effects_cache: HashMap<Id, UserDataMap>,
+    elements: IndexMap<Id, ElementState, IdHasher>,
+    effects_cache: HashMap<Id, UserDataMap, IdHasher>,
     old_damage: VecDeque<Vec<Rectangle<i32, Physical>>>,
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     clear_color: Option<Color32F>,
@@ -509,7 +509,7 @@ impl OutputDamageTracker {
         self.element_damage_index.clear();
 
         let mut element_render_states = RenderElementStates {
-            states: HashMap::with_capacity(elements.len()),
+            states: HashMap::with_capacity_and_hasher(elements.len(), Default::default()),
         };
 
         // we have to take the element damage to be able to move it around

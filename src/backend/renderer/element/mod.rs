@@ -458,11 +458,18 @@ pub fn default_primary_scanout_output_compare<'a>(
     }
 }
 
+/// The hasher of maps keyed by an element's [`Id`].
+///
+/// Compositors look elements up by their id several times for each element and frame (damage tracking, plane
+/// assignment, presentation feedback): `foldhash` hashes an id several times faster than the standard library's
+/// SipHash, still seeded at random.
+pub type IdHasher = foldhash::fast::RandomState;
+
 /// Holds the states for a set of [`RenderElement`]s
 #[derive(Default, Debug, Clone)]
 pub struct RenderElementStates {
     /// Holds the render states of the elements
-    pub states: HashMap<Id, RenderElementState>,
+    pub states: HashMap<Id, RenderElementState, IdHasher>,
 }
 
 impl RenderElementStates {
