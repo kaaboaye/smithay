@@ -945,9 +945,11 @@ impl OutputDamageTracker {
             trace!("clearing damage {:?}", element_damage);
             frame.clear(clear_color, &element_damage)?;
 
-            for (z_index, element) in render_elements.iter().rev().enumerate() {
+            for (z_index, element) in render_elements.iter().enumerate().rev() {
                 let element_id = element.id();
-                let element_geometry = element.geometry(output_scale);
+                // As `damage_output_internal` found it.
+                let element_geometry = self.render_element_geometry[z_index];
+                debug_assert_eq!(element_geometry, element.geometry(output_scale));
 
                 element_damage.clear();
                 element_damage.extend(
@@ -956,8 +958,7 @@ impl OutputDamageTracker {
                         .filter_map(|d| d.intersection(element_geometry)),
                 );
 
-                let element_opaque_regions_range =
-                    self.opaque_regions_index.iter().rev().nth(z_index).unwrap();
+                let element_opaque_regions_range = &self.opaque_regions_index[z_index];
                 element_damage = Rectangle::subtract_rects_many_in_place(
                     element_damage,
                     self.opaque_regions[..element_opaque_regions_range.start]
@@ -993,9 +994,10 @@ impl OutputDamageTracker {
                 );
 
                 let element_src = element.src();
-                if states
-                    .element_render_state(element_id.clone())
-                    .is_some_and(|state| state.needs_capture)
+                if element.is_framebuffer_effect()
+                    && states
+                        .element_render_state(element_id.clone())
+                        .is_some_and(|state| state.needs_capture)
                 {
                     let cache = self
                         .last_state
