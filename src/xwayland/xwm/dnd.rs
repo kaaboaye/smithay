@@ -512,24 +512,12 @@ impl XWmDnd {
             drag_state.last_timestamp = Some(data[3]);
             drag_state.metadata.dnd_actions = actions;
 
-            let mut flags = 1 << 1;
-            if !matches!(&drag_state.wayland, WlState::Cancelled)
-                && drag_state.active_action != DndAction::None
-            {
-                flags |= 1 << 0;
-            }
-            let data = [
+            send_status(
+                &self.selection.conn,
                 *drag.target,
-                flags,
-                0,
-                0,
-                drag_state.active_action.to_x(&self.selection.atoms),
-            ];
-            self.selection.conn.send_event(
-                false,
                 source,
-                EventMask::NO_EVENT,
-                ClientMessageEvent::new(32, source, self.selection.atoms.XdndStatus, data),
+                &drag_state,
+                &self.selection.atoms,
             )?;
             self.selection.conn.flush()?;
 
@@ -677,6 +665,28 @@ impl XWmDnd {
     }
 }
 
+/// Tells the X11 `source` of a drag over the proxy `target` whether the drop would be taken, and with which action.
+fn send_status(
+    conn: &RustConnection,
+    target: X11Window,
+    source: X11Window,
+    state: &XwmSourceState,
+    atoms: &Atoms,
+) -> Result<(), ConnectionError> {
+    let mut flags = 1 << 1;
+    if !matches!(&state.wayland, WlState::Cancelled) && state.active_action != DndAction::None {
+        flags |= 1 << 0;
+    }
+    let data = [target, flags, 0, 0, state.active_action.to_x(atoms)];
+    conn.send_event(
+        false,
+        source,
+        EventMask::NO_EVENT,
+        ClientMessageEvent::new(32, source, atoms.XdndStatus, data),
+    )?;
+    Ok(())
+}
+
 impl DndAction {
     fn from_x(atom: Atom, atoms: &Atoms) -> DndAction {
         match atom {
@@ -778,7 +788,28 @@ impl Source for XwmDndSource {
     }
 
     fn choose_action(&self, action: DndAction) {
-        self.state.lock().unwrap().active_action = action;
+        let mut state = self.state.lock().unwrap();
+        if state.active_action == action {
+            return;
+        }
+        state.active_action = action;
+        // The X11 source hears whether the target takes the drop in answer to its `XdndPosition`, which the proxy
+        // answers at once, but a Wayland target says so only a roundtrip later. Where the pointer stops right after it
+        // entered, the answer to the last position came before the target's, and the source gives up at the release
+        // (GTK: no action, `drag-failed`) while the Wayland target is told of the drop and gets nothing. So it is told
+        // again as the target's answer changes, as an X11 target may do.
+        let Some(source) = state
+            .source
+            .filter(|_| state.x11 == X11State::Active && state.last_timestamp.is_some())
+        else {
+            return;
+        };
+        if let Some(conn) = self.conn.upgrade() {
+            if let Err(err) = send_status(&conn, *self.target, source, &state, &self.atoms) {
+                warn!("Failed to send XdndStatus: {:?}", err);
+            }
+            let _ = conn.flush();
+        }
     }
 
     fn send(&self, mime_type: &str, fd: OwnedFd) {
