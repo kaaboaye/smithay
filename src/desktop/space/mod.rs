@@ -500,8 +500,14 @@ impl<E: SpaceElement + PartialEq> Space<E> {
                         )
                     })
                     .unwrap_or_else(Rectangle::zero);
-                // Check if the bounding box of the toplevel intersects with the output
-                if let Some(mut overlap) = visible.and_then(|visible| output_geometry.intersection(visible)) {
+                // Check if the bounding box of the toplevel intersects with the output. An empty bounding box (a
+                // window before its first buffer) is on no output, also where it lies within one: `intersection`
+                // gives an empty rectangle there, with which the element would enter the output only for its surface
+                // to be left at once, as it has nothing to show.
+                if let Some(mut overlap) = visible
+                    .and_then(|visible| output_geometry.intersection(visible))
+                    .filter(|overlap| !overlap.is_empty())
+                {
                     // output_enter expects the overlap to be relative to the element
                     overlap.loc -= bbox.loc;
                     let old = e.outputs.insert(output.clone(), overlap);
@@ -855,14 +861,24 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     use super::*;
     use crate::output::{Mode, PhysicalProperties, Subpixel};
 
-    /// A window of 100x100 with a shadow of 10 around it, that notes the outputs it enters and leaves.
+    /// A window of 100x100 with a shadow of 10 around it, that notes the outputs it enters and leaves. Until it is
+    /// drawn, it has nothing to show (a window before its first buffer).
     #[derive(Clone)]
-    struct Shadowed(Rc<RefCell<Vec<String>>>);
+    struct Shadowed(Rc<RefCell<Vec<String>>>, Rc<Cell<bool>>);
+
+    impl Default for Shadowed {
+        fn default() -> Self {
+            Shadowed(Rc::default(), Rc::new(Cell::new(true)))
+        }
+    }
 
     impl PartialEq for Shadowed {
         fn eq(&self, other: &Self) -> bool {
@@ -878,10 +894,16 @@ mod tests {
 
     impl SpaceElement for Shadowed {
         fn geometry(&self) -> Rectangle<i32, Logical> {
-            Rectangle::new((10, 10).into(), (100, 100).into())
+            match self.1.get() {
+                true => Rectangle::new((10, 10).into(), (100, 100).into()),
+                false => Rectangle::default(),
+            }
         }
         fn bbox(&self) -> Rectangle<i32, Logical> {
-            Rectangle::new((0, 0).into(), (120, 120).into())
+            match self.1.get() {
+                true => Rectangle::new((0, 0).into(), (120, 120).into()),
+                false => Rectangle::default(),
+            }
         }
         fn is_in_input_region(&self, _point: &Point<f64, Logical>) -> bool {
             false
@@ -918,7 +940,7 @@ mod tests {
         let mut space = Space::default();
         let left = output(&mut space, "left", 0);
         let right = output(&mut space, "right", 100);
-        let window = Shadowed(Rc::default());
+        let window = Shadowed::default();
         let events = || window.0.borrow_mut().drain(..).collect::<Vec<_>>();
 
         // It fills the right output, and its shadow reaches 10 over the left one.
@@ -948,5 +970,30 @@ mod tests {
         space.set_element_output_clip(&window, None);
         space.refresh();
         assert_eq!(events(), ["enter right"], "without a clip, its shadow counts");
+    }
+
+    #[test]
+    fn an_element_with_nothing_to_show_is_on_no_output() {
+        let mut space = Space::default();
+        output(&mut space, "left", 0);
+        let right = output(&mut space, "right", 100);
+        let window = Shadowed::default();
+        window.1.set(false);
+        let events = || window.0.borrow_mut().drain(..).collect::<Vec<_>>();
+
+        // Mapped before its first buffer, where its window will be within the right output.
+        space.map_element(window.clone(), (110, 10), false);
+        space.set_element_output_clip(&window, space.output_geometry(&right));
+        space.refresh();
+        assert_eq!(events(), Vec::<String>::new());
+        assert!(space.outputs_for_element(&window).is_empty());
+
+        space.set_element_output_clip(&window, None);
+        space.refresh();
+        assert_eq!(events(), Vec::<String>::new(), "also without a clip");
+
+        window.1.set(true);
+        space.refresh();
+        assert_eq!(events(), ["enter right"], "drawn");
     }
 }
