@@ -400,6 +400,24 @@ impl<E: SpaceElement + PartialEq> Space<E> {
         })
     }
 
+    /// Returns whether a [`SpaceElement`] overlaps with `output` (as [`Space::outputs_for_element`] says), without
+    /// collecting its outputs.
+    pub fn is_element_on_output(&self, elem: &E, output: &Output) -> bool {
+        self.elements
+            .iter()
+            .find(|e| &e.element == elem)
+            .is_some_and(|e| e.outputs.contains_key(output))
+    }
+
+    /// Iterates the [`SpaceElement`]s that overlap with `output` (as [`Space::outputs_for_element`] says), in the order
+    /// of [`Space::elements`].
+    pub fn elements_on_output<'a>(&'a self, output: &'a Output) -> impl DoubleEndedIterator<Item = &'a E> {
+        self.elements
+            .iter()
+            .filter(move |e| e.outputs.contains_key(output))
+            .map(|e| &e.element)
+    }
+
     /// Returns all [`Output`]s a [`SpaceElement`] overlaps with.
     pub fn outputs_for_element(&self, elem: &E) -> Vec<Output> {
         if !self.elements.iter().any(|e| &e.element == elem) {
