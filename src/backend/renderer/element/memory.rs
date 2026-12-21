@@ -223,8 +223,9 @@ struct MemoryRenderBufferInner {
     transform: Transform,
     opaque_regions: Option<Vec<Rectangle<i32, Buffer>>>,
     damage_bag: DamageBag<i32, Buffer>,
-    textures: HashMap<ErasedContextId, Box<dyn Any + Send>>,
-    renderer_seen: HashMap<ErasedContextId, CommitCounter>,
+    // Looked up at every frame that shows the buffer: foldhash instead of SipHash.
+    textures: HashMap<ErasedContextId, Box<dyn Any + Send>, foldhash::fast::RandomState>,
+    renderer_seen: HashMap<ErasedContextId, CommitCounter, foldhash::fast::RandomState>,
 }
 
 impl Default for MemoryRenderBufferInner {

@@ -1750,7 +1750,7 @@ where
 pub struct MultiTexture(Arc<Mutex<MultiTextureInternal>>);
 #[derive(Debug)]
 struct MultiTextureInternal {
-    textures: HashMap<ErasedContextId, GpuSingleTexture>,
+    textures: HashMap<ErasedContextId, GpuSingleTexture, foldhash::fast::RandomState>,
     size: Size<i32, BufferCoords>,
     format: Option<Fourcc>,
     #[allow(dead_code)]
@@ -1801,7 +1801,7 @@ impl MultiTexture {
             })
             .unwrap_or_else(|| {
                 Arc::new(Mutex::new(MultiTextureInternal {
-                    textures: HashMap::new(),
+                    textures: HashMap::default(),
                     size,
                     format: None,
                     buffer_format,
@@ -1821,7 +1821,7 @@ impl MultiTexture {
 
     fn new(size: Size<i32, BufferCoords>, buffer_format: Format) -> MultiTexture {
         MultiTexture(Arc::new(Mutex::new(MultiTextureInternal {
-            textures: HashMap::new(),
+            textures: HashMap::default(),
             size,
             format: None,
             buffer_format,

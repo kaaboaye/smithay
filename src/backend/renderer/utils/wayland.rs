@@ -47,8 +47,8 @@ pub struct RendererSurfaceState {
     pub(crate) buffer_has_alpha: Option<bool>,
     pub(crate) buffer: Option<Buffer>,
     pub(crate) damage: DamageBag<i32, BufferCoord>,
-    pub(crate) renderer_seen: HashMap<ErasedContextId, CommitCounter>,
-    pub(crate) textures: HashMap<ErasedContextId, Box<dyn Any>>,
+    pub(crate) renderer_seen: HashMap<ErasedContextId, CommitCounter, foldhash::fast::RandomState>,
+    pub(crate) textures: HashMap<ErasedContextId, Box<dyn Any>, foldhash::fast::RandomState>,
     pub(crate) surface_view: Option<SurfaceView>,
     pub(crate) opaque_regions: Vec<Rectangle<i32, Logical>>,
 }
