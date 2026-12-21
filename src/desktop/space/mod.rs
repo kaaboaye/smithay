@@ -38,6 +38,8 @@ crate::utils::ids::id_gen!(space_id);
 struct InnerElement<E> {
     element: E,
     location: Point<i32, Logical>,
+    /// Where the element can be seen, see [`Space::set_element_output_clip`].
+    output_clip: Option<Rectangle<i32, Logical>>,
     outputs: HashMap<Output, Rectangle<i32, Logical>>,
 }
 
@@ -150,15 +152,18 @@ impl<E: SpaceElement + PartialEq> Space<E> {
         P: Into<Point<i32, Logical>>,
     {
         #[allow(clippy::mutable_key_type)]
-        let outputs = if let Some(pos) = self.elements.iter().position(|inner| inner.element == element) {
-            self.elements.remove(pos).outputs
-        } else {
-            HashMap::new()
-        };
+        let (outputs, output_clip) =
+            if let Some(pos) = self.elements.iter().position(|inner| inner.element == element) {
+                let inner = self.elements.remove(pos);
+                (inner.outputs, inner.output_clip)
+            } else {
+                (HashMap::new(), None)
+            };
 
         InnerElement {
             element,
             location: location.into(),
+            output_clip,
             outputs,
         }
     }
@@ -238,6 +243,23 @@ impl<E: SpaceElement + PartialEq> Space<E> {
     {
         if let Some(inner) = self.elements.iter_mut().find(|inner| &inner.element == element) {
             inner.location = location.into();
+        }
+    }
+
+    /// Limits the outputs of a mapped [`SpaceElement`] to those it overlaps within `clip`, in space coordinates, or lifts
+    /// the limit with `None`.
+    ///
+    /// Without a limit an element is on every output its bounding box overlaps ([`Space::outputs_for_element`], the
+    /// output enter and leave of [`Space::refresh`]). A compositor that shows an element only in a part of the space,
+    /// such as a tiling one that draws a window only on the output of its workspace, keeps what the element has beyond
+    /// that part (client-side shadows, a buffer of the size before a resize) from making it enter outputs where nothing
+    /// of it is seen.
+    ///
+    /// Takes effect with the next [`Space::refresh`]. Does nothing for an unmapped element; mapping it again keeps the
+    /// limit.
+    pub fn set_element_output_clip(&mut self, elem: &E, clip: Option<Rectangle<i32, Logical>>) {
+        if let Some(inner) = self.elements.iter_mut().find(|inner| &inner.element == elem) {
+            inner.output_clip = clip;
         }
     }
 
@@ -457,6 +479,11 @@ impl<E: SpaceElement + PartialEq> Space<E> {
             });
 
             let bbox = e.bbox();
+            // What can be seen of it: an output it overlaps only outside that does not count.
+            let visible = match e.output_clip {
+                Some(clip) => clip.intersection(bbox),
+                None => Some(bbox),
+            };
             for output in outputs {
                 let transform: Transform = output.current_transform();
                 let location = output_location(space_id, output);
@@ -474,7 +501,7 @@ impl<E: SpaceElement + PartialEq> Space<E> {
                     })
                     .unwrap_or_else(Rectangle::zero);
                 // Check if the bounding box of the toplevel intersects with the output
-                if let Some(mut overlap) = output_geometry.intersection(bbox) {
+                if let Some(mut overlap) = visible.and_then(|visible| output_geometry.intersection(visible)) {
                     // output_enter expects the overlap to be relative to the element
                     overlap.loc -= bbox.loc;
                     let old = e.outputs.insert(output.clone(), overlap);
@@ -824,4 +851,102 @@ where
     render_elements.extend(space_render_elements.into_iter().map(OutputRenderElements::Space));
 
     damage_tracker.render_output(renderer, framebuffer, age, &render_elements, clear_color)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use super::*;
+    use crate::output::{Mode, PhysicalProperties, Subpixel};
+
+    /// A window of 100x100 with a shadow of 10 around it, that notes the outputs it enters and leaves.
+    #[derive(Clone)]
+    struct Shadowed(Rc<RefCell<Vec<String>>>);
+
+    impl PartialEq for Shadowed {
+        fn eq(&self, other: &Self) -> bool {
+            Rc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl IsAlive for Shadowed {
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    impl SpaceElement for Shadowed {
+        fn geometry(&self) -> Rectangle<i32, Logical> {
+            Rectangle::new((10, 10).into(), (100, 100).into())
+        }
+        fn bbox(&self) -> Rectangle<i32, Logical> {
+            Rectangle::new((0, 0).into(), (120, 120).into())
+        }
+        fn is_in_input_region(&self, _point: &Point<f64, Logical>) -> bool {
+            false
+        }
+        fn set_activate(&self, _activated: bool) {}
+        fn output_enter(&self, output: &Output, _overlap: Rectangle<i32, Logical>) {
+            self.0.borrow_mut().push(format!("enter {}", output.name()));
+        }
+        fn output_leave(&self, output: &Output) {
+            self.0.borrow_mut().push(format!("leave {}", output.name()));
+        }
+    }
+
+    fn output(space: &mut Space<Shadowed>, name: &str, x: i32) -> Output {
+        let physical = PhysicalProperties {
+            size: (0, 0).into(),
+            subpixel: Subpixel::Unknown,
+            make: String::new(),
+            model: String::new(),
+            serial_number: String::new(),
+        };
+        let output = Output::new(name.into(), physical);
+        let mode = Mode {
+            size: (100, 100).into(),
+            refresh: 60_000,
+        };
+        output.change_current_state(Some(mode), None, None, None);
+        space.map_output(&output, (x, 0));
+        output
+    }
+
+    #[test]
+    fn an_element_is_on_the_outputs_it_overlaps_within_its_output_clip() {
+        let mut space = Space::default();
+        let left = output(&mut space, "left", 0);
+        let right = output(&mut space, "right", 100);
+        let window = Shadowed(Rc::default());
+        let events = || window.0.borrow_mut().drain(..).collect::<Vec<_>>();
+
+        // It fills the right output, and its shadow reaches 10 over the left one.
+        space.map_element(window.clone(), (100, 0), false);
+        space.refresh();
+        assert_eq!(events(), ["enter left", "enter right"]);
+
+        space.set_element_output_clip(&window, space.output_geometry(&right));
+        space.refresh();
+        assert_eq!(events(), ["leave left"], "its shadow is not seen there");
+        assert_eq!(space.outputs_for_element(&window), [right.clone()]);
+        assert!(!space.is_element_on_output(&window, &left));
+
+        space.map_element(window.clone(), (100, 0), false);
+        space.refresh();
+        assert_eq!(events(), Vec::<String>::new(), "mapped again, it keeps its clip");
+
+        space.relocate_element(&window, (0, 0));
+        space.set_element_output_clip(&window, space.output_geometry(&left));
+        space.refresh();
+        assert_eq!(
+            events(),
+            ["enter left", "leave right"],
+            "moved to the other output"
+        );
+
+        space.set_element_output_clip(&window, None);
+        space.refresh();
+        assert_eq!(events(), ["enter right"], "without a clip, its shadow counts");
+    }
 }
