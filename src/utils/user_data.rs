@@ -153,7 +153,11 @@ impl UserDataMap {
                 self.insert(init);
 
                 // Return it again immediately.
-                self.list.iter().last().and_then(|entry| entry.data.get::<T>()).unwrap()
+                self.list
+                    .iter()
+                    .last()
+                    .and_then(|entry| entry.data.get::<T>())
+                    .unwrap()
             }
         }
     }
@@ -167,7 +171,11 @@ impl UserDataMap {
                 self.insert_threadsafe(init);
 
                 // Return it again immediately.
-                self.list.iter().last().and_then(|entry| entry.data.get::<T>()).unwrap()
+                self.list
+                    .iter()
+                    .last()
+                    .and_then(|entry| entry.data.get::<T>())
+                    .unwrap()
             }
         }
     }

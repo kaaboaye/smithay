@@ -162,8 +162,8 @@ use crate::{
             Bind, Color32F, DebugFlags, Renderer, RendererSuper, Texture, buffer_y_inverted,
             damage::{Error as OutputDamageTrackerError, OutputDamageTracker},
             element::{
-                Element, Id, IdHasher, Kind, RenderElement, RenderElementPresentationState, RenderElementState,
-                RenderElementStates, RenderingReason, UnderlyingStorage,
+                Element, Id, IdHasher, Kind, RenderElement, RenderElementPresentationState,
+                RenderElementState, RenderElementStates, RenderingReason, UnderlyingStorage,
             },
             sync::SyncPoint,
             utils::{CommitCounter, DamageBag},
@@ -1133,7 +1133,8 @@ where
     cursor_state: Option<CursorState<G>>,
 
     element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
-    previous_element_states: IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
+    previous_element_states:
+        IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
     opaque_regions: Vec<Rectangle<i32, Physical>>,
     element_opaque_regions_workhouse: Vec<Rectangle<i32, Physical>>,
 
@@ -3095,7 +3096,11 @@ where
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
         element_is_opaque: bool,
-        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
+        element_states: &mut IndexMap<
+            Id,
+            ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>,
+            IdHasher,
+        >,
         primary_plane_elements: &[&'a E],
         scale: Scale<f64>,
         frame_state: &mut CompositorFrameState<A, F>,
@@ -3199,7 +3204,11 @@ where
         element: &'a E,
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
-        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
+        element_states: &mut IndexMap<
+            Id,
+            ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>,
+            IdHasher,
+        >,
         scale: Scale<f64>,
         frame_state: &mut CompositorFrameState<A, F>,
         output_transform: Transform,
@@ -3773,7 +3782,11 @@ where
         element: &E,
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
-        element_states: &'a mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
+        element_states: &'a mut IndexMap<
+            Id,
+            ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>,
+            IdHasher,
+        >,
         frame_state: &mut CompositorFrameState<A, F>,
         output_transform: Transform,
         output_geometry: Rectangle<i32, Physical>,
@@ -4027,7 +4040,11 @@ where
         element_zindex: usize,
         element_geometry: Rectangle<i32, Physical>,
         element_is_opaque: bool,
-        element_states: &mut IndexMap<Id, ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>, IdHasher>,
+        element_states: &mut IndexMap<
+            Id,
+            ElementState<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>,
+            IdHasher,
+        >,
         primary_plane_elements: &[&'a E],
         scale: Scale<f64>,
         frame_state: &mut CompositorFrameState<A, F>,
