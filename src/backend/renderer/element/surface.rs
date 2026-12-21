@@ -266,42 +266,76 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
     where
         R::TextureId: Clone + 'static,
     {
-        let id = Id::from_wayland_resource(surface);
-        crate::backend::renderer::utils::import_surface(renderer, states)?;
-
-        let mut alpha_modifier_state = states.cached_state.get::<AlphaModifierSurfaceCachedState>();
-        let alpha_multiplier = alpha_modifier_state.current().multiplier_f32().unwrap_or(1.0);
-
         let Some(data_ref) = states.data_map.get::<RendererSurfaceStateUserData>() else {
             return Ok(None);
         };
-        Ok(Self::from_state(
-            renderer,
+        let alpha_multiplier = if states.cached_state.has::<AlphaModifierSurfaceCachedState>() {
+            states
+                .cached_state
+                .get::<AlphaModifierSurfaceCachedState>()
+                .current()
+                .multiplier_f32()
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let alpha = alpha * alpha_multiplier;
+        let id = Id::from_wayland_resource(surface);
+        let context_id = renderer.context_id();
+
+        let needs_import = {
+            let data = data_ref.lock().unwrap();
+            let Some(buffer) = data.buffer() else {
+                return Ok(None);
+            };
+            if let Some(elem) =
+                Self::from_state_with_context(&context_id, id.clone(), location, alpha, kind, &data, buffer)
+            {
+                return Ok(Some(elem));
+            }
+            !buffer.is_released()
+                && !matches!(
+                    crate::backend::renderer::buffer_type(buffer),
+                    Some(crate::backend::renderer::BufferType::SinglePixel)
+                )
+        };
+
+        if !needs_import {
+            return Ok(None);
+        }
+
+        crate::backend::renderer::utils::import_surface(renderer, states)?;
+        let data = data_ref.lock().unwrap();
+        let Some(buffer) = data.buffer() else {
+            return Ok(None);
+        };
+        Ok(Self::from_state_with_context(
+            &context_id,
             id,
             location,
-            alpha * alpha_multiplier,
+            alpha,
             kind,
-            &data_ref.lock().unwrap(),
+            &data,
+            buffer,
         ))
     }
 
-    fn from_state(
-        renderer: &mut R,
+    fn from_state_with_context(
+        context_id: &crate::backend::renderer::ContextId<R::TextureId>,
         id: Id,
         location: Point<f64, Physical>,
         alpha: f32,
         kind: Kind,
         data: &RendererSurfaceState,
+        buffer: &Buffer,
     ) -> Option<Self>
     where
         R::TextureId: Clone + 'static,
     {
-        let buffer = data.buffer()?.clone();
-
-        let texture = if let Ok(spb) = crate::wayland::single_pixel_buffer::get_single_pixel_buffer(&buffer) {
+        let texture = if let Ok(spb) = crate::wayland::single_pixel_buffer::get_single_pixel_buffer(buffer) {
             WaylandSurfaceTexture::SolidColor(Color32F::from(spb.rgba32f()))
         } else {
-            WaylandSurfaceTexture::Texture(data.texture(renderer.context_id())?.clone())
+            WaylandSurfaceTexture::Texture(data.texture(context_id.clone())?.clone())
         };
 
         Some(Self {
@@ -310,7 +344,7 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
             alpha,
             kind,
             view: data.view()?,
-            buffer,
+            buffer: buffer.clone(),
             buffer_scale: data.buffer_scale(),
             buffer_transform: data.buffer_transform(),
             buffer_dimensions: data.buffer_dimensions?,

@@ -403,6 +403,7 @@ pub struct GlesRenderer {
     opaque_damage: Vec<Rectangle<i32, Physical>>,
 
     // markers
+    context_id: ContextId<GlesTexture>,
     _not_send: PhantomData<*mut ()>,
 
     // debug
@@ -716,9 +717,10 @@ impl GlesRenderer {
         );
         gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
 
-        context
+        let context_id = context
             .user_data()
-            .insert_if_missing_threadsafe(ContextId::<GlesTexture>::new);
+            .get_or_insert_threadsafe(ContextId::<GlesTexture>::new)
+            .clone();
 
         drop(_guard);
 
@@ -749,6 +751,7 @@ impl GlesRenderer {
             opaque_damage: Vec::with_capacity(16),
 
             debug_flags: DebugFlags::empty(),
+            context_id,
             _not_send: PhantomData,
             span,
             gl_debug_span,
@@ -2320,11 +2323,7 @@ impl RendererSuper for GlesRenderer {
 
 impl Renderer for GlesRenderer {
     fn context_id(&self) -> ContextId<GlesTexture> {
-        self.egl
-            .user_data()
-            .get::<ContextId<GlesTexture>>()
-            .unwrap()
-            .clone()
+        self.context_id.clone()
     }
 
     fn downscale_filter(&mut self, filter: TextureFilter) -> Result<(), Self::Error> {

@@ -591,6 +591,10 @@ where
         let mut data_ref = data.lock().unwrap();
         let data = &mut *data_ref;
 
+        if data.textures.contains_key(&context_id) {
+            return Ok(());
+        }
+
         let last_commit = data.renderer_seen.get(&context_id);
         let buffer_damage = data.damage_since(last_commit.copied());
         if let Entry::Vacant(e) = data.textures.entry(context_id.clone()) {
