@@ -524,6 +524,9 @@ impl OutputDamageTracker {
         let mut render_element_geometry = std::mem::take(&mut self.render_element_geometry);
         render_element_geometry.clear();
         let mut render_element_z_index = 0;
+        // The same elements as last time, in the same order and places, each once: then their states are kept and
+        // only their commits move on, and none is gone.
+        let mut elements_unchanged = true;
         for element in elements.iter() {
             let element_id = element.id();
             let element_geometry = element.geometry(output_scale);
@@ -566,7 +569,14 @@ impl OutputDamageTracker {
             let element_src = element.src();
             let element_transform = element.transform();
             let element_alpha = element.alpha();
-            let element_last_state = self.last_state.elements.get(element_id);
+            // Mostly where it was in the list last time.
+            let indexed_state = self
+                .last_state
+                .elements
+                .get_index(render_element_z_index)
+                .filter(|(id, _)| *id == element_id)
+                .map(|(_, state)| state);
+            let element_last_state = indexed_state.or_else(|| self.last_state.elements.get(element_id));
             let element_is_framebuffer_effect = element.is_framebuffer_effect();
 
             self.element_damage_index.push(self.damage.len());
@@ -583,6 +593,7 @@ impl OutputDamageTracker {
                 })
                 .unwrap_or(true)
             {
+                elements_unchanged = false;
                 if let Some(intersection) = element_geometry.intersection(output_geo) {
                     self.damage.push(intersection);
                 }
@@ -595,6 +606,9 @@ impl OutputDamageTracker {
                     );
                 }
             } else {
+                if !indexed_state.is_some_and(|s| s.last_instances.len() == 1) {
+                    elements_unchanged = false;
+                }
                 let element_output_damage = element
                     .damage_since(output_scale, element_last_state.map(|s| s.last_commit))
                     .into_iter()
@@ -654,32 +668,35 @@ impl OutputDamageTracker {
         );
 
         let mut force_effect_redraw = false;
+        elements_unchanged &= render_elements.len() == self.last_state.elements.len();
 
         // add the damage for elements gone that are not covered an opaque region
-        let mut elements_gone = self
-            .last_state
-            .elements
-            .iter()
-            .filter(|(id, _)| {
-                element_render_states
-                    .states
-                    .get(id)
-                    .map(|state| state.presentation_state == RenderElementPresentationState::Skipped)
-                    .unwrap_or(true)
-            })
-            .peekable();
+        if !elements_unchanged {
+            let mut elements_gone = self
+                .last_state
+                .elements
+                .iter()
+                .filter(|(id, _)| {
+                    element_render_states
+                        .states
+                        .get(id)
+                        .map(|state| state.presentation_state == RenderElementPresentationState::Skipped)
+                        .unwrap_or(true)
+                })
+                .peekable();
 
-        if elements_gone.peek().is_some() {
-            force_effect_redraw = true;
-        }
+            if elements_gone.peek().is_some() {
+                force_effect_redraw = true;
+            }
 
-        for (_, state) in elements_gone {
-            self.damage.extend(
-                state
-                    .last_instances
-                    .iter()
-                    .filter_map(|i| i.last_geometry.intersection(output_geo)),
-            );
+            for (_, state) in elements_gone {
+                self.damage.extend(
+                    state
+                        .last_instances
+                        .iter()
+                        .filter_map(|i| i.last_geometry.intersection(output_geo)),
+                );
+            }
         }
 
         // damage regions no longer covered by opaque regions
@@ -818,57 +835,64 @@ impl OutputDamageTracker {
             return element_render_states;
         }
 
-        let mut new_elements_state = std::mem::take(&mut self.last_state.elements);
-        new_elements_state.clear();
-        new_elements_state.reserve(render_elements.len());
-        let new_elements_state =
-            render_elements
-                .iter()
-                .enumerate()
-                .fold(new_elements_state, |mut map, (z_index, elem)| {
-                    let id = elem.id();
-                    let elem_src = elem.src();
-                    let elem_alpha = elem.alpha();
-                    let elem_geometry = render_element_geometry[z_index];
-                    let elem_transform = elem.transform();
-                    let element_is_framebuffer_effect = elem.is_framebuffer_effect();
+        if elements_unchanged {
+            // The same elements in the same places: only their commits move on.
+            for (z_index, elem) in render_elements.iter().enumerate() {
+                self.last_state.elements[z_index].last_commit = elem.current_commit();
+            }
+        } else {
+            let mut new_elements_state = std::mem::take(&mut self.last_state.elements);
+            new_elements_state.clear();
+            new_elements_state.reserve(render_elements.len());
+            let new_elements_state =
+                render_elements
+                    .iter()
+                    .enumerate()
+                    .fold(new_elements_state, |mut map, (z_index, elem)| {
+                        let id = elem.id();
+                        let elem_src = elem.src();
+                        let elem_alpha = elem.alpha();
+                        let elem_geometry = render_element_geometry[z_index];
+                        let elem_transform = elem.transform();
+                        let element_is_framebuffer_effect = elem.is_framebuffer_effect();
 
-                    if let Some(state) = map.get_mut(id) {
-                        state.last_instances.push(ElementInstanceState {
-                            last_src: elem_src,
-                            last_geometry: elem_geometry,
-                            last_transform: elem_transform,
-                            last_alpha: elem_alpha,
-                            last_z_index: z_index,
-                            last_is_framebuffer_effect: element_is_framebuffer_effect,
-                        });
-                    } else {
-                        let current_commit = elem.current_commit();
-                        map.insert(
-                            id.clone(),
-                            ElementState {
-                                last_commit: current_commit,
-                                last_instances: smallvec![ElementInstanceState {
-                                    last_src: elem_src,
-                                    last_geometry: elem_geometry,
-                                    last_transform: elem_transform,
-                                    last_alpha: elem_alpha,
-                                    last_z_index: z_index,
-                                    last_is_framebuffer_effect: element_is_framebuffer_effect,
-                                }],
-                            },
-                        );
-                    }
+                        if let Some(state) = map.get_mut(id) {
+                            state.last_instances.push(ElementInstanceState {
+                                last_src: elem_src,
+                                last_geometry: elem_geometry,
+                                last_transform: elem_transform,
+                                last_alpha: elem_alpha,
+                                last_z_index: z_index,
+                                last_is_framebuffer_effect: element_is_framebuffer_effect,
+                            });
+                        } else {
+                            let current_commit = elem.current_commit();
+                            map.insert(
+                                id.clone(),
+                                ElementState {
+                                    last_commit: current_commit,
+                                    last_instances: smallvec![ElementInstanceState {
+                                        last_src: elem_src,
+                                        last_geometry: elem_geometry,
+                                        last_transform: elem_transform,
+                                        last_alpha: elem_alpha,
+                                        last_z_index: z_index,
+                                        last_is_framebuffer_effect: element_is_framebuffer_effect,
+                                    }],
+                                },
+                            );
+                        }
 
-                    map
-                });
+                        map
+                    });
 
-        self.last_state
-            .effects_cache
-            .retain(|id, _| new_elements_state.contains_key(id));
+            self.last_state
+                .effects_cache
+                .retain(|id, _| new_elements_state.contains_key(id));
+            self.last_state.elements = new_elements_state;
+        }
         self.last_state.size = Some(output_geo.size);
         self.last_state.transform = Some(output_transform);
-        self.last_state.elements = new_elements_state;
         self.last_state.old_damage.push_front(new_damage);
         self.last_state.opaque_regions.clear();
         self.last_state
@@ -1066,5 +1090,94 @@ mod tests {
                 "unknown contents are always drawn"
             );
         }
+    }
+
+    fn damage(
+        tracker: &mut OutputDamageTracker,
+        age: usize,
+        elements: &[SolidColorRenderElement],
+    ) -> Vec<Rectangle<i32, Physical>> {
+        let mut renderer = DummyRenderer;
+        let mut framebuffer = DummyFramebuffer;
+        let result = tracker
+            .render_output(&mut renderer, &mut framebuffer, age, elements, [0.0; 4])
+            .expect("dummy rendering does not fail");
+        result.damage.cloned().unwrap_or_default()
+    }
+
+    fn at(buffer: &SolidColorBuffer, x: i32, y: i32) -> SolidColorRenderElement {
+        SolidColorRenderElement::from_buffer(buffer, Point::from((x, y)), 1.0, 1.0, Kind::Unspecified)
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Physical> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    #[test]
+    fn the_same_elements_in_the_same_places_damage_only_what_they_changed() {
+        let mut a = SolidColorBuffer::new((100, 100), [1.0, 0.0, 0.0, 1.0]);
+        let b = SolidColorBuffer::new((100, 100), [0.0, 0.0, 1.0, 1.0]);
+        let mut tracker = OutputDamageTracker::new((640, 480), 1.0, Transform::Normal);
+        assert!(!damage(&mut tracker, 0, &[at(&a, 10, 10), at(&b, 200, 10)]).is_empty());
+        a.update((100, 100), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(
+            damage(&mut tracker, 1, &[at(&a, 10, 10), at(&b, 200, 10)]),
+            [rect(10, 10, 100, 100)]
+        );
+        assert_eq!(damage(&mut tracker, 1, &[at(&a, 10, 10), at(&b, 200, 10)]), []);
+        a.update((100, 100), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            damage(&mut tracker, 1, &[at(&a, 10, 10), at(&b, 200, 10)]),
+            [rect(10, 10, 100, 100)]
+        );
+        // One gone: where it was.
+        assert_eq!(
+            damage(&mut tracker, 1, &[at(&a, 10, 10)]),
+            [rect(200, 10, 100, 100)]
+        );
+        // Back: where it is.
+        assert_eq!(
+            damage(&mut tracker, 1, &[at(&a, 10, 10), at(&b, 200, 10)]),
+            [rect(200, 10, 100, 100)]
+        );
+    }
+
+    #[test]
+    fn elements_that_change_places_are_damaged() {
+        let a = SolidColorBuffer::new((100, 100), [1.0, 0.0, 0.0, 1.0]);
+        let b = SolidColorBuffer::new((100, 100), [0.0, 0.0, 1.0, 1.0]);
+        let mut tracker = OutputDamageTracker::new((640, 480), 1.0, Transform::Normal);
+        damage(&mut tracker, 0, &[at(&a, 10, 10), at(&b, 50, 50)]);
+        // The other one in front: both, all of them.
+        let swapped = damage(&mut tracker, 1, &[at(&b, 50, 50), at(&a, 10, 10)]);
+        let bounds = swapped.iter().fold(swapped[0], |bounds, r| bounds.merge(*r));
+        assert_eq!(bounds, rect(10, 10, 140, 140));
+        for element in [rect(10, 10, 100, 100), rect(50, 50, 100, 100)] {
+            assert!(Rectangle::subtract_rects_many([element], swapped.iter().copied()).is_empty());
+        }
+        assert_eq!(damage(&mut tracker, 1, &[at(&b, 50, 50), at(&a, 10, 10)]), []);
+        // Moved: where it was and where it is.
+        assert_eq!(
+            damage(&mut tracker, 1, &[at(&b, 60, 50), at(&a, 10, 10)]),
+            [rect(50, 50, 110, 100)]
+        );
+        assert_eq!(damage(&mut tracker, 1, &[at(&b, 60, 50), at(&a, 10, 10)]), []);
+    }
+
+    #[test]
+    fn an_element_shown_twice_is_followed_in_both_places() {
+        let a = SolidColorBuffer::new((100, 100), [1.0, 0.0, 0.0, 1.0]);
+        let mut tracker = OutputDamageTracker::new((640, 480), 1.0, Transform::Normal);
+        damage(&mut tracker, 0, &[at(&a, 10, 10), at(&a, 300, 10)]);
+        assert_eq!(damage(&mut tracker, 1, &[at(&a, 10, 10), at(&a, 300, 10)]), []);
+        assert_eq!(
+            damage(&mut tracker, 1, &[at(&a, 10, 10)]),
+            [rect(300, 10, 100, 100)]
+        );
+        // A second instance where there was none: both of them, as before.
+        let both = [rect(10, 10, 100, 100), rect(300, 10, 100, 100)];
+        assert_eq!(damage(&mut tracker, 1, &[at(&a, 10, 10), at(&a, 300, 10)]), both);
+        assert_eq!(damage(&mut tracker, 1, &[at(&a, 300, 10)]), both);
+        assert_eq!(damage(&mut tracker, 1, &[at(&a, 300, 10)]), []);
     }
 }
