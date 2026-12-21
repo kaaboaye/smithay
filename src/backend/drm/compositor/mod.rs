@@ -1925,15 +1925,19 @@ where
             };
 
             // Then test if the element is completely hidden behind opaque regions
-            element_opaque_regions_workhouse.clear();
-            element_opaque_regions_workhouse.push(element_output_geometry);
-            element_opaque_regions_workhouse = Rectangle::subtract_rects_many_in_place(
-                element_opaque_regions_workhouse,
-                opaque_regions.iter().copied(),
-            );
-            let element_visible_area = element_opaque_regions_workhouse
-                .iter()
-                .fold(0usize, |acc, item| acc + (item.size.w * item.size.h) as usize);
+            let element_visible_area = if opaque_regions.is_empty() {
+                (element_output_geometry.size.w * element_output_geometry.size.h) as usize
+            } else {
+                element_opaque_regions_workhouse.clear();
+                element_opaque_regions_workhouse.push(element_output_geometry);
+                element_opaque_regions_workhouse = Rectangle::subtract_rects_many_in_place(
+                    element_opaque_regions_workhouse,
+                    opaque_regions.iter().copied(),
+                );
+                element_opaque_regions_workhouse
+                    .iter()
+                    .fold(0usize, |acc, item| acc + (item.size.w * item.size.h) as usize)
+            };
 
             if element_visible_area == 0 {
                 // No need to draw a completely hidden element
@@ -1950,13 +1954,19 @@ where
             }
 
             let element_opaque_regions = element.opaque_regions(output_scale);
-            element_opaque_regions_workhouse.clear();
-            element_opaque_regions_workhouse.push(element_output_geometry);
-            element_opaque_regions_workhouse = Rectangle::subtract_rects_many_in_place(
-                element_opaque_regions_workhouse,
-                element_opaque_regions.iter().copied(),
-            );
-            let element_is_opaque = element_opaque_regions_workhouse.is_empty();
+            let element_is_opaque = match element_opaque_regions.len() {
+                0 => false,
+                1 => element_opaque_regions[0].contains_rect(element_output_geometry),
+                _ => {
+                    element_opaque_regions_workhouse.clear();
+                    element_opaque_regions_workhouse.push(element_output_geometry);
+                    element_opaque_regions_workhouse = Rectangle::subtract_rects_many_in_place(
+                        element_opaque_regions_workhouse,
+                        element_opaque_regions.iter().copied(),
+                    );
+                    element_opaque_regions_workhouse.is_empty()
+                }
+            };
 
             opaque_regions.extend(
                 element_opaque_regions

@@ -1437,6 +1437,28 @@ impl<N: Coordinate, Kind> Rectangle<N, Kind> {
         mut rects: Vec<Self>,
         others: impl IntoIterator<Item = Self>,
     ) -> Vec<Self> {
+        let mut others = others.into_iter();
+        // Fast path for the common case of subtracting many rectangles from a single rectangle:
+        // keep the target bounds in registers until an overlap splits or removes it.
+        if rects.len() == 1 {
+            let item = rects[0];
+            let (rx1, ry1) = (item.loc.x, item.loc.y);
+            let (rx2, ry2) = (rx1.saturating_add(item.size.w), ry1.saturating_add(item.size.h));
+            for other in &mut others {
+                let (ox1, oy1) = (other.loc.x, other.loc.y);
+                let (ox2, oy2) = (ox1.saturating_add(other.size.w), oy1.saturating_add(other.size.h));
+                if !(rx1 < ox2 && ox1 < rx2 && ry1 < oy2 && oy1 < ry2) {
+                    continue;
+                }
+                rects.clear();
+                if ox1 <= rx1 && oy1 <= ry1 && ox2 >= rx2 && oy2 >= ry2 {
+                    return rects;
+                }
+                Self::push_subtracted(&mut rects, item, rx1, ry1, rx2, ry2, ox1, oy1, ox2, oy2);
+                break;
+            }
+        }
+
         for other in others {
             // If there is nothing left we can stop,
             // we won't be able to subtract any further
@@ -1444,74 +1466,82 @@ impl<N: Coordinate, Kind> Rectangle<N, Kind> {
                 return rects;
             }
 
+            let (ox1, oy1) = (other.loc.x, other.loc.y);
+            let (ox2, oy2) = (ox1.saturating_add(other.size.w), oy1.saturating_add(other.size.h));
+
             // Walk the original rects back to front
             let mut index = rects.len();
             while index > 0 {
                 index -= 1;
 
+                let item = rects[index];
+                let (rx1, ry1) = (item.loc.x, item.loc.y);
+                let (rx2, ry2) = (rx1.saturating_add(item.size.w), ry1.saturating_add(item.size.h));
+
                 // If there is no overlap there is nothing to subtract
-                let Some(intersection) = rects[index].intersection(other) else {
+                if !(rx1 < ox2 && ox1 < rx2 && ry1 < oy2 && oy1 < ry2) {
                     continue;
-                };
+                }
 
                 // We now know that we have to subtract the other rect
-                let item = rects.swap_remove(index);
+                rects.swap_remove(index);
 
                 // If we are completely contained then nothing is left
-                if other.contains_rect(item) {
+                if ox1 <= rx1 && oy1 <= ry1 && ox2 >= rx2 && oy2 >= ry2 {
                     continue;
                 }
 
-                let top_rect = Rectangle::new(
-                    item.loc,
-                    (item.size.w, intersection.loc.y.saturating_sub(item.loc.y)).into(),
-                );
-                let left_rect: Rectangle<N, Kind> = Rectangle::new(
-                    (item.loc.x, intersection.loc.y).into(),
-                    (intersection.loc.x.saturating_sub(item.loc.x), intersection.size.h).into(),
-                );
-                let right_rect: Rectangle<N, Kind> = Rectangle::new(
-                    (
-                        intersection.loc.x.saturating_add(intersection.size.w),
-                        intersection.loc.y,
-                    )
-                        .into(),
-                    (
-                        (item.loc.x.saturating_add(item.size.w))
-                            .saturating_sub(intersection.loc.x.saturating_add(intersection.size.w)),
-                        intersection.size.h,
-                    )
-                        .into(),
-                );
-                let bottom_rect: Rectangle<N, Kind> = Rectangle::new(
-                    (item.loc.x, intersection.loc.y.saturating_add(intersection.size.h)).into(),
-                    (
-                        item.size.w,
-                        (item.loc.y.saturating_add(item.size.h))
-                            .saturating_sub(intersection.loc.y.saturating_add(intersection.size.h)),
-                    )
-                        .into(),
-                );
-
-                if !top_rect.is_empty() {
-                    rects.push(top_rect);
-                }
-
-                if !left_rect.is_empty() {
-                    rects.push(left_rect);
-                }
-
-                if !right_rect.is_empty() {
-                    rects.push(right_rect);
-                }
-
-                if !bottom_rect.is_empty() {
-                    rects.push(bottom_rect);
-                }
+                Self::push_subtracted(&mut rects, item, rx1, ry1, rx2, ry2, ox1, oy1, ox2, oy2);
             }
         }
 
         rects
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_subtracted(
+        rects: &mut Vec<Self>,
+        item: Self,
+        rx1: N,
+        ry1: N,
+        rx2: N,
+        ry2: N,
+        ox1: N,
+        oy1: N,
+        ox2: N,
+        oy2: N,
+    ) {
+        let ix1 = rx1.max(ox1);
+        let iy1 = ry1.max(oy1);
+        let iw = rx2.min(ox2).saturating_sub(ix1);
+        let ih = ry2.min(oy2).saturating_sub(iy1);
+        let ix_end = ix1.saturating_add(iw);
+        let iy_end = iy1.saturating_add(ih);
+
+        let top_rect = Rectangle::new(item.loc, (item.size.w, iy1.saturating_sub(ry1)).into());
+        let left_rect: Rectangle<N, Kind> =
+            Rectangle::new((rx1, iy1).into(), (ix1.saturating_sub(rx1), ih).into());
+        let right_rect: Rectangle<N, Kind> =
+            Rectangle::new((ix_end, iy1).into(), (rx2.saturating_sub(ix_end), ih).into());
+        let bottom_rect: Rectangle<N, Kind> =
+            Rectangle::new((rx1, iy_end).into(), (item.size.w, ry2.saturating_sub(iy_end)).into());
+
+        if !top_rect.is_empty() {
+            rects.push(top_rect);
+        }
+
+        if !left_rect.is_empty() {
+            rects.push(left_rect);
+        }
+
+        if !right_rect.is_empty() {
+            rects.push(right_rect);
+        }
+
+        if !bottom_rect.is_empty() {
+            rects.push(bottom_rect);
+        }
     }
 }
 
@@ -2023,7 +2053,7 @@ impl From<Transform> for WlTransform {
 
 #[cfg(test)]
 mod tests {
-    use super::{Logical, Rectangle, Size, Transform};
+    use super::{Coordinate, Logical, Rectangle, Size, Transform};
 
     #[test]
     fn transform_rect_ident() {
@@ -2196,6 +2226,95 @@ mod tests {
                 Rectangle::<i32, Logical>::from_size((100, 20).into()),
             ]
         )
+    }
+
+    /// The subtraction as it was before its fast paths, to compare with.
+    fn subtract_rects_many_reference<N: Coordinate>(
+        mut rects: Vec<Rectangle<N, Logical>>,
+        others: impl IntoIterator<Item = Rectangle<N, Logical>>,
+    ) -> Vec<Rectangle<N, Logical>> {
+        for other in others {
+            if rects.is_empty() {
+                return rects;
+            }
+            let mut index = rects.len();
+            while index > 0 {
+                index -= 1;
+                let Some(intersection) = rects[index].intersection(other) else {
+                    continue;
+                };
+                let item = rects.swap_remove(index);
+                if other.contains_rect(item) {
+                    continue;
+                }
+                let top = Rectangle::new(item.loc, (item.size.w, intersection.loc.y.saturating_sub(item.loc.y)).into());
+                let left = Rectangle::new(
+                    (item.loc.x, intersection.loc.y).into(),
+                    (intersection.loc.x.saturating_sub(item.loc.x), intersection.size.h).into(),
+                );
+                let right = Rectangle::new(
+                    (intersection.loc.x.saturating_add(intersection.size.w), intersection.loc.y).into(),
+                    (
+                        (item.loc.x.saturating_add(item.size.w))
+                            .saturating_sub(intersection.loc.x.saturating_add(intersection.size.w)),
+                        intersection.size.h,
+                    )
+                        .into(),
+                );
+                let bottom = Rectangle::new(
+                    (item.loc.x, intersection.loc.y.saturating_add(intersection.size.h)).into(),
+                    (
+                        item.size.w,
+                        (item.loc.y.saturating_add(item.size.h))
+                            .saturating_sub(intersection.loc.y.saturating_add(intersection.size.h)),
+                    )
+                        .into(),
+                );
+                for rect in [top, left, right, bottom] {
+                    if !rect.is_empty() {
+                        rects.push(rect);
+                    }
+                }
+            }
+        }
+        rects
+    }
+
+    #[test]
+    fn rectangle_subtract_rects_many_matches_reference() {
+        // xorshift, so that the cases are the same every run without a dependency.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        for case in 0..200_000 {
+            let rect = |next: &mut dyn FnMut(u64) -> u64| {
+                let (x, y) = (next(40) as i32 - 10, next(40) as i32 - 10);
+                // Empty rectangles too, and some that are large.
+                let (w, h) = if next(8) == 0 { (next(100) as i32, next(100) as i32) } else { (next(25) as i32, next(25) as i32) };
+                Rectangle::<i32, Logical>::new((x, y).into(), (w, h).into())
+            };
+            // One target rectangle most of the time: that is what the fast path is for.
+            let targets = if case % 3 == 0 { next(5) } else { 1 };
+            let rects: Vec<_> = (0..targets).map(|_| rect(&mut next)).collect();
+            let others: Vec<_> = (0..next(9)).map(|_| rect(&mut next)).collect();
+            let expected = subtract_rects_many_reference(rects.clone(), others.clone());
+            assert_eq!(
+                Rectangle::subtract_rects_many_in_place(rects.clone(), others.clone()),
+                expected,
+                "{rects:?} - {others:?}"
+            );
+            let as_f64 = |r: &Rectangle<i32, Logical>| r.to_f64();
+            let (rects, others): (Vec<_>, Vec<_>) =
+                (rects.iter().map(as_f64).collect(), others.iter().map(as_f64).collect());
+            assert_eq!(
+                Rectangle::subtract_rects_many_in_place(rects.clone(), others.clone()),
+                subtract_rects_many_reference(rects, others),
+            );
+        }
     }
 
     #[test]

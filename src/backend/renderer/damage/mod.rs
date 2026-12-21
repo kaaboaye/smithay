@@ -537,15 +537,19 @@ impl OutputDamageTracker {
             };
 
             // Then test if the element is completely hidden behind opaque regions
-            element_visible_area_workhouse.clear();
-            element_visible_area_workhouse.push(element_output_geometry);
-            element_visible_area_workhouse = Rectangle::subtract_rects_many_in_place(
-                element_visible_area_workhouse,
-                self.opaque_regions.iter().copied(),
-            );
-            let element_visible_area = element_visible_area_workhouse
-                .iter()
-                .fold(0usize, |acc, item| acc + (item.size.w * item.size.h) as usize);
+            let element_visible_area = if self.opaque_regions.is_empty() {
+                (element_output_geometry.size.w * element_output_geometry.size.h) as usize
+            } else {
+                element_visible_area_workhouse.clear();
+                element_visible_area_workhouse.push(element_output_geometry);
+                element_visible_area_workhouse = Rectangle::subtract_rects_many_in_place(
+                    element_visible_area_workhouse,
+                    self.opaque_regions.iter().copied(),
+                );
+                element_visible_area_workhouse
+                    .iter()
+                    .fold(0usize, |acc, item| acc + (item.size.w * item.size.h) as usize)
+            };
 
             // No need to draw a completely hidden element
             if element_visible_area == 0 {
@@ -679,14 +683,16 @@ impl OutputDamageTracker {
         }
 
         // damage regions no longer covered by opaque regions
-        element_damage.clear();
-        element_damage.extend_from_slice(&self.last_state.opaque_regions);
-        element_damage =
-            Rectangle::subtract_rects_many_in_place(element_damage, self.opaque_regions.iter().copied());
-        if element_damage.iter().any(|rect| !rect.is_empty()) {
-            force_effect_redraw = true;
+        if self.last_state.opaque_regions != self.opaque_regions {
+            element_damage.clear();
+            element_damage.extend_from_slice(&self.last_state.opaque_regions);
+            element_damage =
+                Rectangle::subtract_rects_many_in_place(element_damage, self.opaque_regions.iter().copied());
+            if element_damage.iter().any(|rect| !rect.is_empty()) {
+                force_effect_redraw = true;
+            }
+            self.damage.extend_from_slice(&element_damage);
         }
-        self.damage.extend_from_slice(&element_damage);
 
         // we no longer need the element damage, return it so that we can
         // re-use its allocation next time
