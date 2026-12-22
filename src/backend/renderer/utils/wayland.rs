@@ -657,18 +657,20 @@ impl Cacheable for EarlyShmCopy {
     }
 }
 
-/// Copies the shm buffer that the commit being made attaches to a surface that shows nothing yet into `renderer`,
-/// and gives the buffer back to the client at once (`wl_buffer.release`), before the commit is applied.
+/// Copies the shm buffer that the commit being made attaches to a surface into `renderer`, and gives the buffer back
+/// to the client at once (`wl_buffer.release`), before the commit is applied.
 ///
 /// Call it from a pre-commit hook ([`add_pre_commit_hook`](compositor::add_pre_commit_hook)) of a commit the
-/// compositor holds back (with a [`Blocker`](compositor::Blocker)) while it lets the client draw its next frame
-/// (its frame callback): the client can draw that into the same buffer instead of taking another one. Once the
-/// commit is applied, the surface shows the copy, as if [`RendererSurfaceState::release_shm_buffer`] had been
-/// called then.
+/// compositor holds back (with a [`Blocker`](compositor::Blocker)): a new window that may draw its next frame
+/// meanwhile (its frame callback) draws it into the same buffer instead of taking another one, and the copy of a
+/// window that waits for other windows is made while the compositor waits, not when the commit is applied. Once the
+/// commit is applied, the surface shows the copy, as if [`RendererSurfaceState::release_shm_buffer`] had been called
+/// then.
 ///
-/// Only for a surface that shows nothing and has no commits held back already: renderers copy a buffer into the
-/// texture the surface shows where that has the same size, which would show the buffer before its commit. As for
-/// [`RendererSurfaceState::release_shm_buffer`], only with renderers that copy shm buffers into textures of their
+/// Once for a commit, only for a surface that has no commits held back already, and only if it shows nothing yet or a
+/// buffer of another size: the GLES and pixman renderers copy a buffer into the texture the surface shows where that
+/// has the same size, which would show the buffer before its commit, and one of another size into a new texture. As
+/// for [`RendererSurfaceState::release_shm_buffer`], only with renderers that copy shm buffers into textures of their
 /// own, and only if every renderer that is going to draw the surface is this one: others cannot import the buffer
 /// anymore and do not draw the surface until its next commit.
 ///
@@ -678,11 +680,10 @@ where
     R: Renderer + ImportAll,
     R::TextureId: 'static,
 {
-    let shows = states
-        .data_map
-        .get::<RendererSurfaceStateUserData>()
-        .is_some_and(|data| data.lock().unwrap().buffer.is_some());
-    if shows {
+    // Copied already: `release` must not go out twice.
+    if states.cached_state.has::<EarlyShmCopy>()
+        && states.cached_state.get::<EarlyShmCopy>().pending().0.is_some()
+    {
         return Ok(false);
     }
     let buffer = {
@@ -699,6 +700,20 @@ where
             _ => return Ok(false),
         }
     };
+    let Some(size) = buffer_dimensions(&buffer) else {
+        return Ok(false);
+    };
+    // The renderers would copy a buffer of the same size into the texture the surface shows.
+    let shows_same_size = states
+        .data_map
+        .get::<RendererSurfaceStateUserData>()
+        .is_some_and(|data| {
+            let data = data.lock().unwrap();
+            data.buffer.is_some() && data.buffer_dimensions.is_none_or(|shown| shown == size)
+        });
+    if shows_same_size {
+        return Ok(false);
+    }
     // Explicit synchronization is for dmabufs only; its release point says when the buffer is free.
     #[cfg(feature = "backend_drm")]
     if states
@@ -710,9 +725,6 @@ where
     {
         return Ok(false);
     }
-    let Some(size) = buffer_dimensions(&buffer) else {
-        return Ok(false);
-    };
     let texture = match renderer.import_buffer(&buffer, Some(states), &[Rectangle::from_size(size)]) {
         Some(Ok(texture)) => texture,
         Some(Err(err)) => return Err(err),
