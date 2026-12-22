@@ -300,6 +300,7 @@ mod atoms {
             INCR,
             DELETE,
             _XSETTINGS_S0,
+            MANAGER,
 
             // dnd
             XdndSelection,
@@ -1015,7 +1016,8 @@ impl X11Wm {
         debug!(window = win, "Created WM Window");
 
         let conn = Arc::new(conn);
-        let xsettings = XSettings::new(&conn, screen.root_depth, screen.root, &atoms)?;
+        // Not an XSETTINGS manager until the compositor sets settings (`X11Wm::set_xsettings`).
+        let xsettings = XSettings::new(&atoms);
         conn.flush()?;
 
         let source = X11Source::new(Arc::clone(&conn), win, atoms._SMITHAY_CLOSE_CONNECTION);
@@ -1395,6 +1397,12 @@ impl X11Wm {
     }
 
     /// Updates XSETTINGS with the newly provided name/value-pairs.
+    ///
+    /// The window manager publishes them as the screen's XSETTINGS manager (it owns `_XSETTINGS_S0`), which it
+    /// becomes at the first call, and at later ones while it is none, only if no other client is one: a manager that
+    /// was there first (such as `xsettingsd`) keeps the selection, and one that takes it later ends this window
+    /// manager's part (see [`X11Wm::is_xsettings_manager`]). Until it is the manager, the settings are kept for when
+    /// it becomes one. A window manager that never sets any is no XSETTINGS manager.
     pub fn set_xsettings(
         &mut self,
         settings: impl Iterator<Item = (String, Value)>,
@@ -1405,7 +1413,7 @@ impl X11Wm {
                 .map_err(move |error| SettingsError::NameError { name, error })?;
         }
 
-        self.xsettings.update(&self.conn)?;
+        self.xsettings.update(&self.conn, &self.screen)?;
 
         Ok(())
     }
@@ -1416,7 +1424,7 @@ impl X11Wm {
             self.xsettings.remove(&name).is_some() | any_removed
         });
         if removed {
-            self.xsettings.update(&self.conn)?;
+            self.xsettings.publish(&self.conn)?;
         }
         Ok(())
     }
@@ -1424,7 +1432,13 @@ impl X11Wm {
     /// Clears all settings from XSETTINGS.
     pub fn clear_xsettings(&mut self) -> Result<(), ConnectionError> {
         self.xsettings.clear();
-        self.xsettings.update(&self.conn)
+        self.xsettings.publish(&self.conn)
+    }
+
+    /// Whether this window manager is the screen's XSETTINGS manager, so that X11 clients get the settings of
+    /// [`X11Wm::set_xsettings`].
+    pub fn is_xsettings_manager(&self) -> bool {
+        self.xsettings.is_manager()
     }
 
     /// Gets the current primary output as advertised by xrandr
@@ -1591,7 +1605,7 @@ where
     match event {
         Event::CreateNotify(n) => {
             if n.window == *xwm.wm_window
-                || n.window == *xwm.xsettings.window
+                || xwm.xsettings.is_window(n.window)
                 || xwm.clipboard.has_window(&n.window)
                 || xwm.primary.has_window(&n.window)
                 || xwm.dnd.has_window(&n.window)
@@ -2201,6 +2215,9 @@ where
                     }
                 }
             }
+        }
+        Event::SelectionClear(n) if n.selection == xwm.atoms._XSETTINGS_S0 => {
+            xwm.xsettings.selection_cleared(n.owner);
         }
         Event::SelectionRequest(n) => {
             let selection_type = match n.selection {

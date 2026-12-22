@@ -4,20 +4,29 @@
 
 use std::{borrow::Borrow, collections::HashMap, hash::Hash, sync::Arc};
 
-use tracing::debug;
+use tracing::{debug, warn};
 use x11rb::{
     connection::Connection,
-    errors::{ConnectionError, ReplyOrIdError},
-    protocol::xproto::{ConnectionExt as _, PropMode, Window, WindowClass},
+    errors::{ConnectionError, ReplyError, ReplyOrIdError},
+    protocol::xproto::{
+        ClientMessageEvent, ConnectionExt as _, EventMask, PropMode, Screen, Window, WindowClass,
+    },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
 
 use crate::xwayland::xwm::OwnedX11Window;
 
+/// The XSETTINGS of the window manager, published only while it is the screen's XSETTINGS manager.
+///
+/// It becomes one only when the compositor sets settings and no other client (such as `xsettingsd` or
+/// `gnome-settings-daemon`) is one, and it stops being one when another takes the selection, as the specification
+/// asks of a manager: an X11 window manager like i3 is no XSETTINGS manager at all, and a manager that started before
+/// the compositor (or before it restarted) keeps its selection.
 #[derive(Debug)]
 pub(super) struct XSettings {
-    pub(super) window: OwnedX11Window,
+    /// The window that owns `_XSETTINGS_S0` and carries the settings, while this window manager is the manager.
+    window: Option<OwnedX11Window>,
     atoms: super::Atoms,
     values: HashMap<String, Setting>,
     current_serial: u32,
@@ -81,17 +90,72 @@ pub enum NameError {
 }
 
 impl XSettings {
-    pub(super) fn new(
-        conn: &Arc<RustConnection>,
-        depth: u8,
-        root: Window,
-        atoms: &super::Atoms,
-    ) -> Result<XSettings, ReplyOrIdError> {
-        let win = conn.generate_id()?;
+    pub(super) fn new(atoms: &super::Atoms) -> XSettings {
+        XSettings {
+            window: None,
+            atoms: *atoms,
+            values: HashMap::default(),
+            current_serial: 0,
+        }
+    }
+
+    /// Whether `window` is the one this window manager publishes its settings on.
+    pub(super) fn is_window(&self, window: Window) -> bool {
+        self.window.as_ref().is_some_and(|own| **own == window)
+    }
+
+    /// Whether this window manager is the XSETTINGS manager of the screen.
+    pub(super) fn is_manager(&self) -> bool {
+        self.window.is_some()
+    }
+
+    /// Another client took `_XSETTINGS_S0` from `owner`: if that was this window manager's window, it is no manager
+    /// any more, and its window goes.
+    pub(super) fn selection_cleared(&mut self, owner: Window) {
+        if self.is_window(owner) {
+            debug!(window = owner, "Another XSETTINGS manager took the selection");
+            self.window = None;
+        }
+    }
+
+    /// Becomes the XSETTINGS manager of the screen with the settings unless another client is one.
+    fn manage(&mut self, conn: &Arc<RustConnection>, screen: &Screen) -> Result<(), ConnectionError> {
+        let win = match conn.generate_id() {
+            Ok(win) => win,
+            Err(ReplyOrIdError::ConnectionError(err)) => return Err(err),
+            Err(err) => {
+                warn!(?err, "Could not become the XSETTINGS manager");
+                return Ok(());
+            }
+        };
+        // Nobody may take the selection between the look at its owner and the taking.
+        conn.grab_server()?;
+        let owner = conn.get_selection_owner(self.atoms._XSETTINGS_S0)?.reply();
+        let owner = match owner {
+            Ok(reply) => reply.owner,
+            Err(err) => {
+                let _ = conn.ungrab_server();
+                return match err {
+                    ReplyError::ConnectionError(err) => Err(err),
+                    ReplyError::X11Error(err) => {
+                        warn!(?err, "Could not become the XSETTINGS manager");
+                        Ok(())
+                    }
+                };
+            }
+        };
+        if owner != x11rb::NONE {
+            conn.ungrab_server()?;
+            debug!(
+                owner,
+                "Another client is the XSETTINGS manager, leaving it the selection"
+            );
+            return Ok(());
+        }
         conn.create_window(
-            depth,
+            screen.root_depth,
             win,
-            root,
+            screen.root,
             // x, y, width, height, border width
             0,
             0,
@@ -102,17 +166,25 @@ impl XSettings {
             x11rb::COPY_FROM_PARENT,
             &Default::default(),
         )?;
-        conn.set_selection_owner(win, atoms._XSETTINGS_S0, x11rb::CURRENT_TIME)?;
+        self.window = Some(OwnedX11Window::new(win, conn));
+        // The settings are there before any client learns of the manager.
+        self.publish(conn)?;
+        conn.set_selection_owner(win, self.atoms._XSETTINGS_S0, x11rb::CURRENT_TIME)?;
+        conn.ungrab_server()?;
+        // Clients that are already there look for the new manager only when told (ICCCM 2.8, manager selections).
+        conn.send_event(
+            false,
+            screen.root,
+            EventMask::STRUCTURE_NOTIFY,
+            ClientMessageEvent::new(
+                32,
+                screen.root,
+                self.atoms.MANAGER,
+                [x11rb::CURRENT_TIME, self.atoms._XSETTINGS_S0, win, 0, 0],
+            ),
+        )?;
         debug!(window = win, "Created XSettings window");
-
-        let mut this = XSettings {
-            window: OwnedX11Window::new(win, conn),
-            atoms: *atoms,
-            values: HashMap::default(),
-            current_serial: 0,
-        };
-        this.update(conn)?;
-        Ok(this)
+        Ok(())
     }
 
     pub fn set(&mut self, name: impl Into<String>, value: impl Into<Value>) -> Result<(), NameError> {
@@ -202,10 +274,28 @@ impl XSettings {
         data
     }
 
-    pub(super) fn update(&mut self, conn: &RustConnection) -> Result<(), ConnectionError> {
+    /// Publishes the settings, after becoming the XSETTINGS manager if no other client is one. Without becoming it,
+    /// they wait for a later update.
+    pub(super) fn update(
+        &mut self,
+        conn: &Arc<RustConnection>,
+        screen: &Screen,
+    ) -> Result<(), ConnectionError> {
+        if self.window.is_some() {
+            self.publish(conn)
+        } else {
+            self.manage(conn, screen)
+        }
+    }
+
+    /// Publishes the settings if this window manager is the XSETTINGS manager.
+    pub(super) fn publish(&mut self, conn: &RustConnection) -> Result<(), ConnectionError> {
+        let Some(window) = self.window.as_ref().map(|window| **window) else {
+            return Ok(());
+        };
         conn.change_property8(
             PropMode::REPLACE,
-            *self.window,
+            window,
             self.atoms._XSETTINGS_SETTINGS,
             self.atoms._XSETTINGS_SETTINGS,
             &self.serialize(),
